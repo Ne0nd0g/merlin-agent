@@ -67,28 +67,29 @@ import (
 
 // Client is a type of MerlinClient that is used to send and receive Merlin messages from the Merlin server
 type Client struct {
-	Authenticator authenticators.Authenticator
-	authenticated bool              // authenticated tracks if the Agent has successfully authenticated
-	Client        merlinHTTP.Client // Client to send messages with
-	ClientType    merlinHTTP.Type
-	Protocol      string                    // Protocol contains the transportation protocol the agent is using (i.e., http2 or smb-reverse)
-	URL           []string                  // A slice of URLs to send messages to (e.g., https://127.0.0.1:443/test.php)
-	Host          string                    // HTTP Host header value
-	Proxy         string                    // Proxy string
-	ProxyUser     string                    // ProxyUser string
-	ProxyPass     string                    // ProxyPass string
-	JWT           string                    // JSON Web Token for authorization
-	Headers       map[string]string         // Additional HTTP headers to add to the request
-	secret        []byte                    // The secret key used to encrypt communications
-	UserAgent     string                    // HTTP User-Agent value
-	PaddingMax    int                       // PaddingMax is the maximum size allowed for a randomly selected message padding length
-	Parrot        string                    // Parrot is a feature of the github.com/refraction-networking/utls to mimic a specific browser
-	JA3           string                    // JA3 is a string that represents how the TLS client should be configured, if applicable
-	psk           string                    // psk is the Pre-Shared Key secret the agent will use to start authentication
-	AgentID       uuid.UUID                 // AgentID the Agent's unique identifier
-	currentURL    int                       // the current URL the agent is communicating with
-	transformers  []transformer.Transformer // Transformers an ordered list of transforms (encoding/encryption) to apply when constructing a message
-	insecureTLS   bool                      // insecureTLS is a boolean that determines if the InsecureSkipVerify flag is set to true or false
+	Authenticator  authenticators.Authenticator
+	authenticated  bool              // authenticated tracks if the Agent has successfully authenticated
+	Client         merlinHTTP.Client // Client to send messages with
+	ClientType     merlinHTTP.Type
+	baseClientType merlinHTTP.Type           // Protocol-selected transport retained while JA3 overrides it.
+	Protocol       string                    // Protocol contains the transportation protocol the agent is using (i.e., http2 or smb-reverse)
+	URL            []string                  // A slice of URLs to send messages to (e.g., https://127.0.0.1:443/test.php)
+	Host           string                    // HTTP Host header value
+	Proxy          string                    // Proxy string
+	ProxyUser      string                    // ProxyUser string
+	ProxyPass      string                    // ProxyPass string
+	JWT            string                    // JSON Web Token for authorization
+	Headers        map[string]string         // Additional HTTP headers to add to the request
+	secret         []byte                    // The secret key used to encrypt communications
+	UserAgent      string                    // HTTP User-Agent value
+	PaddingMax     int                       // PaddingMax is the maximum size allowed for a randomly selected message padding length
+	Parrot         string                    // Parrot is a feature of the github.com/refraction-networking/utls to mimic a specific browser
+	JA3            string                    // JA3 is a string that represents how the TLS client should be configured, if applicable
+	psk            string                    // psk is the Pre-Shared Key secret the agent will use to start authentication
+	AgentID        uuid.UUID                 // AgentID the Agent's unique identifier
+	currentURL     int                       // the current URL the agent is communicating with
+	transformers   []transformer.Transformer // Transformers an ordered list of transforms (encoding/encryption) to apply when constructing a message
+	insecureTLS    bool                      // insecureTLS is a boolean that determines if the InsecureSkipVerify flag is set to true or false
 	sync.Mutex
 }
 
@@ -234,6 +235,7 @@ func New(config Config) (*Client, error) {
 	if client.Protocol == "http3" {
 		client.ClientType = merlinHTTP.HTTP3
 	}
+	client.baseClientType = client.ClientType
 
 	// If JA3 or Parrot was set, override the client type forcing HTTP/1.1 using the uTLS client
 	if client.JA3 != "" {
@@ -551,24 +553,35 @@ func (client *Client) Set(key string, value string) (err error) {
 		client.Client, err = merlinHTTP.NewHTTPClient(httpConfig)
 	case "ja3":
 		ja3String := strings.Trim(value, "\"'")
+		clientType := merlinHTTP.JA3
+		if ja3String == "" {
+			clientType = client.baseClientType
+			if clientType == merlinHTTP.UNDEFINED {
+				switch client.Protocol {
+				case "h2", "h2c":
+					clientType = merlinHTTP.HTTP2
+				case "http3":
+					clientType = merlinHTTP.HTTP3
+				default:
+					clientType = merlinHTTP.HTTP
+				}
+			}
+		}
+		httpConfig := merlinHTTP.Config{ClientType: clientType, Insecure: client.insecureTLS,
+			JA3: ja3String, Protocol: client.Protocol, ProxyURL: client.Proxy,
+			ProxyUser: client.ProxyUser, ProxyPass: client.ProxyPass}
+		next, buildErr := merlinHTTP.NewHTTPClient(httpConfig)
+		if buildErr != nil {
+			return buildErr
+		}
 		if ja3String != "" {
 			cli.Message(cli.NOTE, fmt.Sprintf("Set agent JA3 signature to:%s", ja3String))
 		} else if ja3String == "" {
 			cli.Message(cli.NOTE, fmt.Sprintf("Setting agent client back to default using %s protocol", client.Protocol))
 		}
 		client.JA3 = ja3String
-		// Build HTTP client config
-		httpConfig := merlinHTTP.Config{
-			ClientType: client.ClientType,
-			Insecure:   client.insecureTLS,
-			JA3:        client.JA3,
-			Parrot:     client.Parrot,
-			Protocol:   client.Protocol,
-			ProxyURL:   client.Proxy,
-			ProxyUser:  client.ProxyUser,
-			ProxyPass:  client.ProxyPass,
-		}
-		client.Client, err = merlinHTTP.NewHTTPClient(httpConfig)
+		client.ClientType = clientType
+		client.Client = next
 	case "jwt":
 		// TODO Parse the JWT to make sure it is valid first
 		client.JWT = value
@@ -607,6 +620,8 @@ func (client *Client) Get(key string) (value string) {
 	cli.Message(cli.DEBUG, fmt.Sprintf("clients/http.Get(): entering into function with key: %s", key))
 	defer cli.Message(cli.DEBUG, fmt.Sprintf("clients/http.Get(): leaving function with value: %s", value))
 	switch strings.ToLower(key) {
+	case "client-mode":
+		value = "merlin"
 	case "ja3":
 		value = client.JA3
 	case "paddingmax":

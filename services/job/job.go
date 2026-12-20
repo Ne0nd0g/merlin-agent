@@ -140,11 +140,32 @@ func (s *Service) Control(job jobs.Job) {
 		cli.Message(cli.NOTE, "Received agent re-initialize message")
 		s.AgentService.SetAuthenticated(false)
 	case "ja3":
-		if len(cmd.Args) < 1 {
-			results.Stderr = fmt.Sprintf("the ja3 control command requires 1 argument but received %d", len(cmd.Args))
+		if len(cmd.Args) < 1 || len(cmd.Args) > 2 {
+			results.Stderr = fmt.Sprintf("the ja3 control command requires a signature and optional rollback count, received %d arguments", len(cmd.Args))
 			break
 		}
-		err := s.ClientService.SetJA3(cmd.Args[0])
+		rollbackCount := 3
+		if len(cmd.Args) == 2 {
+			for _, ch := range cmd.Args[1] {
+				if ch < '0' || ch > '9' {
+					results.Stderr = "the ja3 rollback count must be a nonnegative decimal integer"
+					break
+				}
+			}
+			if cmd.Args[1] == "" {
+				results.Stderr = "the ja3 rollback count must be a nonnegative decimal integer"
+			}
+			if results.Stderr != "" {
+				break
+			}
+			var parseErr error
+			rollbackCount, parseErr = strconv.Atoi(cmd.Args[1])
+			if parseErr != nil {
+				results.Stderr = fmt.Sprintf("invalid ja3 rollback count: %s", parseErr)
+				break
+			}
+		}
+		err := s.ClientService.SetJA3WithRollback(cmd.Args[0], rollbackCount, job.ID)
 		if err != nil {
 			results.Stderr = fmt.Sprintf("there was an error setting the client's JA3 string:\r\n%s", err.Error())
 		}

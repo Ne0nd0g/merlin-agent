@@ -6,6 +6,10 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
 
 ## [Unreleased]
 
+### Fixed
+
+- Apply an operator-issued JA3 signature to the TLS client and restore the protocol client after the configured consecutive failed sends (three by default, or disabled with zero). Preserve queued results through recovery, report it on the original Mythic JA3 task, and leave startup JA3 settings outside this policy.
+
 ### Security
 
 - Updated the Go toolchain and vulnerable HTTP and compression dependencies, and migrated JWT and JWE handling to go-jose v4 while preserving Merlin server interoperability.

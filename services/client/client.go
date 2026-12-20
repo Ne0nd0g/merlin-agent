@@ -23,6 +23,7 @@ package client
 
 import (
 	"fmt"
+	"sync"
 	// Internal
 	"github.com/Ne0nd0g/merlin-agent/v2/clients"
 	"github.com/Ne0nd0g/merlin-agent/v2/clients/memory"
@@ -32,7 +33,12 @@ import (
 
 // Service is the structure used to interact with Client objects
 type Service struct {
-	ClientRepo clients.Repository
+	ClientRepo       clients.Repository
+	rollbackMu       sync.Mutex
+	rollbackCount    int
+	rollbackFailures int
+	recoveryPending  bool
+	rollbackTaskID   string
 }
 
 // memoryService is an in-memory instantiation of the client service
@@ -107,6 +113,74 @@ func (s *Service) Send(msg messages.Base) ([]messages.Base, error) {
 // SetJA3 updates the HTTP client's JA3 signature to the provided value
 func (s *Service) SetJA3(ja3 string) error {
 	return s.ClientRepo.SetJA3(ja3)
+}
+
+// SetJA3WithRollback applies an operator command and replaces its one-shot recovery policy.
+func (s *Service) SetJA3WithRollback(ja3 string, count int, taskID string) error {
+	s.rollbackMu.Lock()
+	defer s.rollbackMu.Unlock()
+	ja3 = strings.Trim(ja3, "\"'")
+	if err := s.ClientRepo.SetJA3(ja3); err != nil {
+		return err
+	}
+	s.rollbackCount = count
+	s.rollbackFailures = 0
+	s.recoveryPending = false
+	s.rollbackTaskID = taskID
+	if ja3 == "" {
+		s.rollbackCount = 0
+		s.rollbackTaskID = ""
+	}
+	return nil
+}
+
+// JA3SendFailed counts consecutive failed sends and restores the protocol client at the threshold.
+func (s *Service) JA3SendFailed(maxRetry, failed int) (bool, error) {
+	s.rollbackMu.Lock()
+	defer s.rollbackMu.Unlock()
+	if s.rollbackCount == 0 {
+		return false, nil
+	}
+	s.rollbackFailures++
+	if s.rollbackFailures < s.rollbackCount && (maxRetry == 0 || failed < maxRetry) {
+		return false, nil
+	}
+	if err := s.ClientRepo.SetJA3(""); err != nil {
+		return false, err
+	}
+	s.rollbackCount = 0
+	s.rollbackFailures = 0
+	s.recoveryPending = true
+	return true, nil
+}
+
+// JA3SendSucceeded clears the failure streak without changing the selected transport.
+func (s *Service) JA3SendSucceeded() {
+	s.rollbackMu.Lock()
+	s.rollbackFailures = 0
+	s.rollbackMu.Unlock()
+}
+
+// JA3RecoveryPending reports whether the selected client still owes a recovery notice.
+func (s *Service) JA3RecoveryPending() bool {
+	s.rollbackMu.Lock()
+	defer s.rollbackMu.Unlock()
+	return s.recoveryPending
+}
+
+// JA3RecoveryTaskID identifies the Mythic JA3 task that may receive a late recovery result.
+func (s *Service) JA3RecoveryTaskID() string {
+	s.rollbackMu.Lock()
+	defer s.rollbackMu.Unlock()
+	return s.rollbackTaskID
+}
+
+// JA3RecoveryReported marks the recovery update delivered.
+func (s *Service) JA3RecoveryReported() {
+	s.rollbackMu.Lock()
+	s.recoveryPending = false
+	s.rollbackTaskID = ""
+	s.rollbackMu.Unlock()
 }
 
 // SetListener updates the listener ID used with peer-to-peer clients

@@ -83,26 +83,27 @@ var socksCounter = sync.Map{}
 
 // Client is a type of MerlinClient that is used to send and receive Merlin messages from the Merlin server
 type Client struct {
-	Authenticator authenticators.Authenticator
-	authenticated bool              // authenticated tracks if the Agent has successfully authenticated
-	AgentID       uuid.UUID         // TODO can this be recovered through reflection since client is embedded into agent?
-	MythicID      uuid.UUID         // The identifier used by the Mythic framework
-	Client        merlinHTTP.Client // Client to send messages with
-	ClientType    merlinHTTP.Type
-	Protocol      string                    // The HTTP protocol the client will use
-	URL           string                    // URL to send messages to (e.g., https://127.0.0.1:443/test.php)
-	Host          string                    // HTTP Host header value
-	Proxy         string                    // Proxy string
-	Headers       map[string]string         // Additional HTTP headers to add to the request
-	UserAgent     string                    // HTTP User-Agent value
-	PaddingMax    int                       // PaddingMax is the maximum size allowed for a randomly selected message padding length
-	JA3           string                    // JA3 is a string that represents how the TLS client should be configured, if applicable
-	Parrot        string                    // Parrot is a feature of the github.com/refraction-networking/utls to mimic a specific browser
-	psk           []byte                    // PSK is the Pre-Shared Key secret the agent will use to start encrypted key exchange
-	secret        []byte                    // Secret is the current key that is being used to encrypt & decrypt data
-	privKey       *rsa.PrivateKey           // Agent's RSA Private key to decrypt traffic
-	insecureTLS   bool                      // insecureTLS is a boolean that determines if the InsecureSkipVerify flag is set to true or false
-	transformers  []transformer.Transformer // Transformers an ordered list of transforms (encoding/encryption) to apply when constructing a message
+	Authenticator  authenticators.Authenticator
+	authenticated  bool              // authenticated tracks if the Agent has successfully authenticated
+	AgentID        uuid.UUID         // TODO can this be recovered through reflection since client is embedded into agent?
+	MythicID       uuid.UUID         // The identifier used by the Mythic framework
+	Client         merlinHTTP.Client // Client to send messages with
+	ClientType     merlinHTTP.Type
+	baseClientType merlinHTTP.Type           // Protocol-selected transport retained while JA3 overrides it.
+	Protocol       string                    // The HTTP protocol the client will use
+	URL            string                    // URL to send messages to (e.g., https://127.0.0.1:443/test.php)
+	Host           string                    // HTTP Host header value
+	Proxy          string                    // Proxy string
+	Headers        map[string]string         // Additional HTTP headers to add to the request
+	UserAgent      string                    // HTTP User-Agent value
+	PaddingMax     int                       // PaddingMax is the maximum size allowed for a randomly selected message padding length
+	JA3            string                    // JA3 is a string that represents how the TLS client should be configured, if applicable
+	Parrot         string                    // Parrot is a feature of the github.com/refraction-networking/utls to mimic a specific browser
+	psk            []byte                    // PSK is the Pre-Shared Key secret the agent will use to start encrypted key exchange
+	secret         []byte                    // Secret is the current key that is being used to encrypt & decrypt data
+	privKey        *rsa.PrivateKey           // Agent's RSA Private key to decrypt traffic
+	insecureTLS    bool                      // insecureTLS is a boolean that determines if the InsecureSkipVerify flag is set to true or false
+	transformers   []transformer.Transformer // Transformers an ordered list of transforms (encoding/encryption) to apply when constructing a message
 }
 
 // Config is a structure used to pass in all necessary information to instantiate a new Client
@@ -263,6 +264,7 @@ func New(config Config) (*Client, error) {
 	if client.Protocol == "http3" {
 		client.ClientType = merlinHTTP.HTTP3
 	}
+	client.baseClientType = client.ClientType
 
 	// If JA3 or Parrot was set, override the client type forcing HTTP/1.1 using the uTLS client
 	if client.JA3 != "" {
@@ -515,7 +517,20 @@ func (client *Client) Set(key string, value string) error {
 	switch strings.ToLower(key) {
 	case "ja3":
 		ja3String := strings.Trim(value, "\"'")
-		client.Client, err = getClient(client.Protocol, client.Proxy, ja3String, client.Parrot, client.insecureTLS)
+		parrot := client.Parrot
+		if ja3String == "" {
+			parrot = ""
+		}
+		next, buildErr := getClient(client.Protocol, client.Proxy, ja3String, parrot, client.insecureTLS)
+		if buildErr != nil {
+			return buildErr
+		}
+		client.Client = next
+		if ja3String != "" {
+			client.ClientType = merlinHTTP.JA3
+		} else {
+			client.ClientType = client.baseClientType
+		}
 		if ja3String != "" {
 			cli.Message(cli.NOTE, fmt.Sprintf("Set agent JA3 signature to:%s", ja3String))
 		} else if ja3String == "" {
@@ -544,6 +559,8 @@ func (client *Client) Get(key string) string {
 	cli.Message(cli.DEBUG, "Entering into clients.mythic.Get()...")
 	cli.Message(cli.DEBUG, fmt.Sprintf("Key: %s", key))
 	switch strings.ToLower(key) {
+	case "client-mode":
+		return "mythic"
 	case "ja3":
 		return client.JA3
 	case "paddingmax":

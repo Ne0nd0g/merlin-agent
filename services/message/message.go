@@ -69,6 +69,12 @@ func NewMessageService(agent uuid.UUID) *Service {
 // Check does not block but looks to see if there are any jobs or delegates that need to be returned to the Merlin server
 func (s *Service) Check() (msg messages.Base) {
 	cli.Message(cli.DEBUG, "services/message.Check(): entering into function")
+	// A failed send is replayed before newly completed jobs or an empty check-in.
+	select {
+	case msg = <-out:
+		return
+	default:
+	}
 	msg.ID = s.Agent
 	// Check to see if there are any Jobs to be returned to the Merlin server
 	returnJobs := s.JobService.Check()
@@ -172,4 +178,19 @@ func (s *Service) Store(msg messages.Base) {
 	cli.Message(cli.DEBUG, fmt.Sprintf("services/messages.Store(): Entering into function with: %+v", msg))
 	defer cli.Message(cli.DEBUG, "services/messages.Store(): Leaving function...")
 	out <- msg
+}
+
+// QueueJA3Recovery sends one late result through Mythic's existing task response path.
+func (s *Service) QueueJA3Recovery(taskID string) {
+	if taskID == "" {
+		return
+	}
+	s.Store(messages.Base{
+		ID:   s.Agent,
+		Type: messages.JOBS,
+		Payload: []jobs.Job{{
+			ID: taskID, AgentID: s.Agent, Type: jobs.RESULT,
+			Payload: jobs.Results{Stdout: "JA3 rollback: active JA3 cleared; protocol client restored"},
+		}},
+	})
 }

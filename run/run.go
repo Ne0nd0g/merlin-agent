@@ -144,6 +144,10 @@ func checkIn() {
 		// This call DOES NOT block and will return a CheckIn message if there are no other messages in the queue
 		msg = messageService.Check()
 	}
+	recoveryNotice := msg.Type == messages.CHECKIN && clientService.JA3RecoveryPending() && c.Get("client-mode") == "merlin"
+	if recoveryNotice {
+		msg.Payload = messages.AgentInfo{}
+	}
 
 	// Send the message to Merlin server or parent Agent
 	bases, err := c.Send(msg)
@@ -152,6 +156,21 @@ func checkIn() {
 		agentService.IncrementFailed()
 		a := agentService.Get()
 		cli.Message(cli.WARN, err.Error())
+		recovered, rollbackErr := clientService.JA3SendFailed(a.MaxRetry(), a.Failed())
+		if rollbackErr != nil {
+			cli.Message(cli.WARN, fmt.Sprintf("JA3 rollback failed: %s", rollbackErr))
+		}
+		// Keep the queued message for the next scheduled send, including the first default-client attempt.
+		messageService.Store(msg)
+		if recovered {
+			cli.Message(cli.NOTE, "JA3 failed sends reached the rollback threshold; restored the protocol client")
+			if a.MaxRetry() != 0 {
+				agentService.SetFailedCheckIn(a.MaxRetry() - 1)
+			} else {
+				agentService.SetFailedCheckIn(0)
+			}
+			a = agentService.Get()
+		}
 		// Determine if the max number of failed checkins has been reached
 		if a.Failed() >= a.MaxRetry() && a.MaxRetry() != 0 {
 			cli.Message(cli.WARN, fmt.Sprintf("maximum number of failed checkin attempts reached: %d, quitting...", a.MaxRetry()))
@@ -160,8 +179,6 @@ func checkIn() {
 			cli.Message(cli.NOTE, fmt.Sprintf("%d out of %d total failed checkins", a.Failed(), a.MaxRetry()))
 		}
 
-		// Put the jobs back into the queue if there was an error
-		messageService.Store(msg)
 		/*
 			if msg.Type == messages.JOBS {
 				err = messageService.Handle(msg)
@@ -179,6 +196,13 @@ func checkIn() {
 		return
 	}
 
+	clientService.JA3SendSucceeded()
+	if clientService.JA3RecoveryPending() && c.Get("client-mode") == "mythic" {
+		messageService.QueueJA3Recovery(clientService.JA3RecoveryTaskID())
+		clientService.JA3RecoveryReported()
+	} else if recoveryNotice {
+		clientService.JA3RecoveryReported()
+	}
 	agentService.SetFailedCheckIn(0)
 	agentService.SetStatusCheckIn(time.Now().UTC())
 
