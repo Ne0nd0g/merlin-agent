@@ -39,8 +39,8 @@ import (
 	"time"
 
 	// 3rd Party
-	"github.com/go-jose/go-jose/v3"
-	"github.com/go-jose/go-jose/v3/jwt"
+	"github.com/go-jose/go-jose/v4"
+	"github.com/go-jose/go-jose/v4/jwt"
 	"github.com/google/uuid"
 
 	// Merlin Message
@@ -314,13 +314,13 @@ func (client *Client) getJWT() (string, error) {
 		ID:       client.AgentID.String(),
 	}
 
-	agentJWT, err := jwt.SignedAndEncrypted(signer, encrypter).Claims(cl).CompactSerialize()
+	agentJWT, err := jwt.SignedAndEncrypted(signer, encrypter).Claims(cl).Serialize()
 	if err != nil {
 		return "", fmt.Errorf("there was an error serializing the JWT:\r\n%s", err)
 	}
 
 	// Parse it to check for errors
-	_, errParse := jwt.ParseSignedAndEncrypted(agentJWT)
+	_, errParse := jwt.ParseSignedAndEncrypted(agentJWT, []jose.KeyAlgorithm{jose.DIRECT}, []jose.ContentEncryption{jose.A256GCM}, []jose.SignatureAlgorithm{jose.HS256})
 	if errParse != nil {
 		return "", fmt.Errorf("there was an error parsing the encrypted JWT:\r\n%s", errParse.Error())
 	}

@@ -49,7 +49,6 @@ server with `../merlin/test/smoke/run.sh`.
 
 ## Conventions
 
-- **Branches:** do all work on `dev` (or a feature branch). **Never commit to `main`.**
-- **Commits:** the maintainer signs every commit with a YubiKey. **Do not run `git commit`** —
-  stage changes and propose a commit message. Do **not** add a `Co-Authored-By` trailer.
+- **Branches:** work on local `feature/<name>` branches from `dev`; never commit on `dev` or `main`.
+- **Commits:** agents commit verified groups with `git commit --no-gpg-sign -F <file>`, then run `merlin-land --check` on final tips. The maintainer runs `merlin-land --execute` to re-sign and publish. Agents never sign, push or land. Do not add a `Co-Authored-By` trailer.
 - Match surrounding style; keep the GPLv3 license header on new Go files.
