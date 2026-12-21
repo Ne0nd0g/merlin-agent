@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
 
 ### Fixed
 
+- Return Mythic transformer decode errors instead of panicking on malformed responses; based on the fix contributed by @gak3r in merlin-agent PR #46.
 - Apply an operator-issued JA3 signature to the TLS client and restore the protocol client after the configured consecutive failed sends (three by default, or disabled with zero). Preserve queued results through recovery, report it on the original Mythic JA3 task, and leave startup JA3 settings outside this policy.
 
 ### Security
