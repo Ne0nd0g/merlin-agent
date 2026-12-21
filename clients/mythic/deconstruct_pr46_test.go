@@ -76,6 +76,22 @@ func TestDeconstructValidPostResponse(t *testing.T) {
 	}
 }
 
+func TestDeconstructValidCheckIn(t *testing.T) {
+	id := uuid.MustParse("11111111-1111-4111-8111-111111111111")
+	callbackID := uuid.MustParse("33333333-3333-4333-8333-333333333333")
+	client := &Client{AgentID: id, MythicID: id}
+	client.transformers = append(client.transformers, mythicEncoder.NewEncoder())
+	data := []byte(base64.StdEncoding.EncodeToString([]byte(id.String() + `{"action":"checkin","status":"success","id":"` + callbackID.String() + `"}`)))
+
+	got, err := client.Deconstruct(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 0 || client.MythicID != callbackID {
+		t.Fatalf("Deconstruct returned %+v and callback ID %s, want successful check-in", got, client.MythicID)
+	}
+}
+
 func TestDeconstructRejectsConfiguredNonByteTransformer(t *testing.T) {
 	client := &Client{}
 	client.transformers = append(client.transformers, hexEncoder.NewEncoder(hexEncoder.STRING))
