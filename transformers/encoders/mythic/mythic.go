@@ -60,6 +60,10 @@ func (c *Coder) Deconstruct(data, id []byte) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Verify the payload is long enough to contain the UUID
+	if len(payload) < 36 {
+		return nil, fmt.Errorf("transformers/encoders/mythic/http.Deconstruct(): payload length %d is shorter than the UUID", len(payload))
+	}
 	// Validate the UUID
 	if string(payload[:36]) != string(id) {
 		return nil, fmt.Errorf("transformers/encoders/mythic/http.Deconstruct(): UUID mismatch have: %s want: %s", string(payload[:36]), string(id))

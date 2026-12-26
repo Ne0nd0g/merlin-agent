@@ -25,11 +25,14 @@ package mythic
 import (
 	"encoding/base64"
 	"encoding/hex"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
 	hexEncoder "github.com/Ne0nd0g/merlin-agent/v2/transformers/encoders/hex"
 	mythicEncoder "github.com/Ne0nd0g/merlin-agent/v2/transformers/encoders/mythic"
+	"github.com/Ne0nd0g/merlin-agent/v2/transformers/encrypters/aes"
 	messages "github.com/Ne0nd0g/merlin-message"
 	"github.com/google/uuid"
 )
@@ -47,6 +50,10 @@ func TestDeconstructTransformerErrors(t *testing.T) {
 	}{
 		{"invalid Base64", []byte("!"), "illegal base64 data"},
 		{"wrong UUID", []byte(base64.StdEncoding.EncodeToString([]byte(wrongID.String() + `{"action":"get_tasking","tasks":[]}`))), "UUID mismatch"},
+		{"empty payload", []byte{}, "shorter than the UUID"},
+		{"short payload", []byte("eA=="), "shorter than the UUID"},
+		{"one byte short of the UUID", []byte(base64.StdEncoding.EncodeToString([]byte(id.String()[:35]))), "shorter than the UUID"},
+		{"UUID without a message", []byte(base64.StdEncoding.EncodeToString([]byte(id.String()))), "did not contain a known action"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -56,6 +63,43 @@ func TestDeconstructTransformerErrors(t *testing.T) {
 			}
 			if len(got) != 0 {
 				t.Fatalf("Deconstruct returned partial messages: %+v", got)
+			}
+		})
+	}
+}
+
+// TestSendShortResponse sends real HTTP responses through the default Mythic transformers (mythic,aes).
+// A chunked response has an unknown content length, so an empty one gets past the empty response check in Send.
+func TestSendShortResponse(t *testing.T) {
+	id := uuid.MustParse("11111111-1111-4111-8111-111111111111")
+
+	tests := []struct {
+		name string
+		body string
+	}{
+		{"empty chunked", ""},
+		{"short", "eA=="},
+		{"one byte short of the UUID", base64.StdEncoding.EncodeToString([]byte(id.String()[:35]))},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				// Flushing the headers before the body forces a chunked response
+				w.WriteHeader(http.StatusOK)
+				w.(http.Flusher).Flush()
+				_, _ = w.Write([]byte(tt.body))
+			}))
+			defer server.Close()
+
+			client := &Client{AgentID: id, MythicID: id, URL: server.URL, Client: server.Client(), secret: make([]byte, 32)}
+			client.transformers = append(client.transformers, mythicEncoder.NewEncoder(), aes.NewEncrypter())
+
+			got, err := client.Send(messages.Base{ID: id, Type: messages.CHECKIN})
+			if err == nil || !strings.Contains(err.Error(), "shorter than the UUID") {
+				t.Fatalf("Send error = %v, want a short payload error", err)
+			}
+			if len(got) != 0 {
+				t.Fatalf("Send returned partial messages: %+v", got)
 			}
 		})
 	}
