@@ -220,7 +220,7 @@ func (s *Service) Control(job jobs.Job) {
 			results.Stderr = fmt.Sprintf("the parrot command requires 1 argument but received %d", len(cmd.Args))
 			break
 		}
-		err := s.ClientService.SetParrot(cmd.Args[0])
+		err := s.ClientService.SetParrotWithRollback(cmd.Args[0], job.ID)
 		if err != nil {
 			results.Stderr = fmt.Sprintf("there was an error setting the HTTP client's parrot value: %s", err)
 			break

@@ -28,8 +28,10 @@ import (
 )
 
 type rollbackRepo struct {
-	ja3    string
-	setErr error
+	ja3       string
+	parrot    string
+	setErr    error
+	parrotErr error
 }
 
 func (r *rollbackRepo) Add(clients.Client)  {}
@@ -43,7 +45,13 @@ func (r *rollbackRepo) SetJA3(value string) error {
 }
 func (r *rollbackRepo) SetListener(string) error { return nil }
 func (r *rollbackRepo) SetPadding(string) error  { return nil }
-func (r *rollbackRepo) SetParrot(string) error   { return nil }
+func (r *rollbackRepo) SetParrot(value string) error {
+	if r.parrotErr != nil {
+		return r.parrotErr
+	}
+	r.parrot = value
+	return nil
+}
 
 func TestJA3RollbackThresholdAndSuccess(t *testing.T) {
 	r := &rollbackRepo{}

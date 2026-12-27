@@ -39,6 +39,7 @@ type Service struct {
 	rollbackFailures int
 	recoveryPending  bool
 	rollbackTaskID   string
+	rollbackKind     string // "ja3" or "parrot": which command owns the one-shot recovery policy
 }
 
 // memoryService is an in-memory instantiation of the client service
@@ -127,6 +128,7 @@ func (s *Service) SetJA3WithRollback(ja3 string, count int, taskID string) error
 	s.rollbackFailures = 0
 	s.recoveryPending = false
 	s.rollbackTaskID = taskID
+	s.rollbackKind = "ja3"
 	if ja3 == "" {
 		s.rollbackCount = 0
 		s.rollbackTaskID = ""
@@ -145,7 +147,14 @@ func (s *Service) JA3SendFailed(maxRetry, failed int) (bool, error) {
 	if s.rollbackFailures < s.rollbackCount && (maxRetry == 0 || failed < maxRetry) {
 		return false, nil
 	}
-	if err := s.ClientRepo.SetJA3(""); err != nil {
+	// Clear only the setting that armed the policy, so a parrot rollback leaves a JA3 alone and vice versa.
+	var err error
+	if s.rollbackKind == "parrot" {
+		err = s.ClientRepo.SetParrot("")
+	} else {
+		err = s.ClientRepo.SetJA3("")
+	}
+	if err != nil {
 		return false, err
 	}
 	s.rollbackCount = 0
@@ -193,9 +202,42 @@ func (s *Service) SetPadding(padding string) error {
 	return s.ClientRepo.SetPadding(padding)
 }
 
-// SetParrot updates the HTTP client's configuration to parrot the provided browser
-func (s *Service) SetParrot(parrot string) error {
-	return s.ClientRepo.SetParrot(parrot)
+// SetParrotWithRollback applies an operator parrot command and replaces its one-shot recovery policy.
+// A valid name arms the same send-failure rollback the JA3 command uses, with a fixed count of three. An unknown
+// name is refused by the client and changes nothing, including an already armed policy. An empty name clears the
+// parrot and disarms only a parrot policy; a JA3 policy stays armed.
+func (s *Service) SetParrotWithRollback(parrot, taskID string) error {
+	s.rollbackMu.Lock()
+	defer s.rollbackMu.Unlock()
+	parrot = strings.Trim(parrot, "\"'")
+	if err := s.ClientRepo.SetParrot(parrot); err != nil {
+		return err
+	}
+	if parrot == "" {
+		if s.rollbackKind == "parrot" {
+			s.rollbackCount = 0
+			s.rollbackFailures = 0
+			s.recoveryPending = false
+			s.rollbackTaskID = ""
+		}
+		return nil
+	}
+	s.rollbackCount = 3
+	s.rollbackFailures = 0
+	s.recoveryPending = false
+	s.rollbackTaskID = taskID
+	s.rollbackKind = "parrot"
+	return nil
+}
+
+// RecoveryMessage returns the operator-facing text for the pending rollback notice, naming the command that fired it.
+func (s *Service) RecoveryMessage() string {
+	s.rollbackMu.Lock()
+	defer s.rollbackMu.Unlock()
+	if s.rollbackKind == "parrot" {
+		return "parrot rollback: active parrot cleared; protocol client restored"
+	}
+	return "JA3 rollback: active JA3 cleared; protocol client restored"
 }
 
 // Synchronous returns if the client doesn't sleep (synchronous) or if it does sleep (asynchronous)

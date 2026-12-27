@@ -180,8 +180,9 @@ func (s *Service) Store(msg messages.Base) {
 	out <- msg
 }
 
-// QueueJA3Recovery sends one late result through Mythic's existing task response path.
-func (s *Service) QueueJA3Recovery(taskID string) {
+// QueueRecovery sends one late result through Mythic's existing task response path. The stdout names the command
+// that fired the rollback (a JA3 signature or a parrot), so the result lands on the task that set it.
+func (s *Service) QueueRecovery(taskID, stdout string) {
 	if taskID == "" {
 		return
 	}
@@ -190,7 +191,7 @@ func (s *Service) QueueJA3Recovery(taskID string) {
 		Type: messages.JOBS,
 		Payload: []jobs.Job{{
 			ID: taskID, AgentID: s.Agent, Type: jobs.RESULT,
-			Payload: jobs.Results{Stdout: "JA3 rollback: active JA3 cleared; protocol client restored"},
+			Payload: jobs.Results{Stdout: stdout},
 		}},
 	})
 }

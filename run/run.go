@@ -198,7 +198,7 @@ func checkIn() {
 
 	clientService.JA3SendSucceeded()
 	if clientService.JA3RecoveryPending() && c.Get("client-mode") == "mythic" {
-		messageService.QueueJA3Recovery(clientService.JA3RecoveryTaskID())
+		messageService.QueueRecovery(clientService.JA3RecoveryTaskID(), clientService.RecoveryMessage())
 		clientService.JA3RecoveryReported()
 	} else if recoveryNotice {
 		clientService.JA3RecoveryReported()
