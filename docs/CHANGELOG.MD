@@ -6,6 +6,11 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
 
 ## [Unreleased]
 
+### Changed
+
+- Run the vet, test, vulnerability, lint, security and CodeQL checks on the Mythic client, which CI skipped because it needs the `mythic` build tag.
+- Moved the Mythic client's HTTP/2 transports from the deprecated `golang.org/x/net/http2` package to Go's standard library, as the Merlin HTTP client already does.
+
 ### Fixed
 
 - Return Mythic transformer decode errors instead of panicking on malformed responses; based on the fix contributed by @gak3r in merlin-agent PR #46.

@@ -29,7 +29,7 @@ on:
 
 jobs:
   analyze:
-    name: Analyze
+    name: Analyze (${{ matrix.name }})
     runs-on: ubuntu-latest
     timeout-minutes: 360
     permissions:
@@ -40,13 +40,17 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        language: [ 'go' ]
+        # The mythic build tag adds the Mythic client and swaps other clients for stubs. Each build gets its
+        # own analysis because one CodeQL database cannot hold both versions of the swapped packages.
+        include:
+          - { name: go, tags: "" }
+          - { name: go-mythic, tags: mythic }
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      # Ensure CodeQL's autobuild uses the Go version this module targets.
+      # Set up Go before CodeQL, which traces the go command it finds on PATH when it starts.
       - name: Set up Go
         uses: actions/setup-go@v7
         with:
@@ -56,13 +60,15 @@ jobs:
       - name: Initialize CodeQL
         uses: github/codeql-action/init@v4
         with:
-          languages: ${{ matrix.language }}
+          languages: go
+          build-mode: manual
           # queries: security-extended,security-and-quality
 
-      - name: Autobuild
-        uses: github/codeql-action/autobuild@v4
+      # Autobuild has no way to set a build tag.
+      - name: Build
+        run: go build -tags "${{ matrix.tags }}" ./...
 
       - name: Perform CodeQL Analysis
         uses: github/codeql-action/analyze@v4
         with:
-          category: "/language:${{ matrix.language }}"
+          category: "/language:${{ matrix.name }}"

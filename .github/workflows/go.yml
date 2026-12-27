@@ -113,6 +113,49 @@ jobs:
             exit 1
           fi
 
+  mythic:
+    # clients/mythic and transformers/encoders/mythic only compile with the mythic build tag, and the
+    # tag swaps other clients for stubs. The jobs above never see those files, so repeat their checks here.
+    name: Mythic client
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          check-latest: true
+
+      - name: Vet
+        run: go vet -tags mythic ./...
+
+      - name: Test
+        run: go test -tags mythic ./...
+
+      - name: Vulnerability scan (govulncheck)
+        run: go run golang.org/x/vuln/cmd/govulncheck@latest -tags mythic ./...
+
+      - name: golangci-lint
+        uses: golangci/golangci-lint-action@v9
+        with:
+          version: latest
+          args: --build-tags=mythic
+
+      - name: gosec
+        # See the gosec job for why this gates on the finding count.
+        run: |
+          out="${RUNNER_TEMP}/gosec.json"
+          go run github.com/securego/gosec/v2/cmd/gosec@v2.29.0 \
+            -no-fail -exclude G115 -tags mythic -fmt json -out "$out" ./...
+          found=$(jq '.Stats.found' "$out")
+          echo "gosec real issues found: $found (SSA/type-error analysis noise is tolerated)"
+          if [ "$found" -ne 0 ]; then
+            jq -r '.Issues[] | "  \(.severity)/\(.confidence) \(.rule_id) \(.file):\(.line) \(.details)"' "$out"
+            exit 1
+          fi
+
   cross-compile:
     name: Cross-compile (${{ matrix.goos }}/${{ matrix.goarch }})
     runs-on: ubuntu-latest
