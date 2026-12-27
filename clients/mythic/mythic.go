@@ -27,19 +27,15 @@ import (
 	"bytes"
 	"crypto/rand"
 	"crypto/rsa"
-	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
 	rand2 "math/rand"
 	"net/http"
-	"net/url"
-	"os"
 	"strconv"
 	"strings"
 	"sync"
-	"time"
 
 	// 3rd Party
 	"github.com/google/uuid"
@@ -55,7 +51,6 @@ import (
 	"github.com/Ne0nd0g/merlin-agent/v2/cli"
 	"github.com/Ne0nd0g/merlin-agent/v2/core"
 	merlinHTTP "github.com/Ne0nd0g/merlin-agent/v2/http"
-	"github.com/Ne0nd0g/merlin-agent/v2/http/utls"
 	"github.com/Ne0nd0g/merlin-agent/v2/services/agent"
 	transformer "github.com/Ne0nd0g/merlin-agent/v2/transformers"
 	b64 "github.com/Ne0nd0g/merlin-agent/v2/transformers/encoders/base64"
@@ -514,26 +509,41 @@ func (client *Client) Set(key string, value string) error {
 	switch strings.ToLower(key) {
 	case "ja3":
 		ja3String := strings.Trim(value, "\"'")
-		parrot := client.Parrot
+		// A JA3 signature uses the uTLS transport. Clearing it returns to the protocol-selected transport,
+		// which includes the Windows WinHTTP client when the payload was built with it.
+		clientType := merlinHTTP.JA3
 		if ja3String == "" {
-			parrot = ""
+			clientType = client.baseClientType
+			if clientType == merlinHTTP.UNDEFINED {
+				switch client.Protocol {
+				case "h2", "h2c":
+					clientType = merlinHTTP.HTTP2
+				case "http3":
+					clientType = merlinHTTP.HTTP3
+				default:
+					clientType = merlinHTTP.HTTP
+				}
+			}
 		}
-		next, buildErr := getClient(client.Protocol, client.Proxy, ja3String, parrot, client.insecureTLS)
+		httpConfig := merlinHTTP.Config{
+			ClientType: clientType,
+			Insecure:   client.insecureTLS,
+			JA3:        ja3String,
+			Protocol:   client.Protocol,
+			ProxyURL:   client.Proxy,
+		}
+		next, buildErr := merlinHTTP.NewHTTPClient(httpConfig)
 		if buildErr != nil {
 			return buildErr
 		}
-		client.Client = next
-		if ja3String != "" {
-			client.ClientType = merlinHTTP.JA3
-		} else {
-			client.ClientType = client.baseClientType
-		}
 		if ja3String != "" {
 			cli.Message(cli.NOTE, fmt.Sprintf("Set agent JA3 signature to:%s", ja3String))
-		} else if ja3String == "" {
+		} else {
 			cli.Message(cli.NOTE, fmt.Sprintf("Setting agent client back to default using %s protocol", client.Protocol))
 		}
 		client.JA3 = ja3String
+		client.ClientType = clientType
+		client.Client = next
 	case "paddingmax":
 		client.PaddingMax, err = strconv.Atoi(value)
 	case "parrot":
@@ -614,81 +624,6 @@ func (client *Client) Get(key string) string {
 	default:
 		return fmt.Sprintf("unknown mythic client configuration setting: %s", key)
 	}
-}
-
-// getClient returns an HTTP client for the passed protocol, proxy, and ja3 string
-func getClient(protocol string, proxyURL string, ja3 string, parrot string, insecure bool) (*http.Client, error) {
-	cli.Message(cli.DEBUG, "Entering into clients.mythic.getClient()...")
-	cli.Message(cli.DEBUG, fmt.Sprintf("Protocol: %s, Proxy: %s, JA3 String: %s, Parrot: %s", protocol, proxyURL, ja3, parrot))
-	/* #nosec G402 */
-	// G402: TLS InsecureSkipVerify set true. (Confidence: HIGH, Severity: HIGH) Allowed for testing
-	// Setup TLS configuration
-	TLSConfig := &tls.Config{
-		MinVersion:         tls.VersionTLS12,
-		InsecureSkipVerify: insecure, // #nosec G402 - intentionally configurable to allow self-signed certificates. See https://github.com/Ne0nd0g/merlin/issues/59
-		CipherSuites: []uint16{
-			tls.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
-			tls.TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA,
-		},
-	}
-
-	// Proxy
-	proxyFunc, errProxy := getProxy(protocol, proxyURL)
-	if errProxy != nil {
-		return nil, errProxy
-	}
-
-	// JA3
-	if ja3 != "" {
-		transport, err := utls.NewTransportFromJA3(ja3, insecure, proxyFunc)
-		if err != nil {
-			return nil, err
-		}
-		return &http.Client{Transport: transport}, nil
-	}
-
-	// Parrot - If a JA3 string was set, it will be used, and the parroting will be ignored
-	if parrot != "" {
-		// Build the transport
-		transport, err := utls.NewTransportFromParrot(parrot, insecure, proxyFunc)
-		if err != nil {
-			return nil, err
-		}
-		return &http.Client{Transport: transport}, nil
-	}
-
-	var transport http.RoundTripper
-	switch strings.ToLower(protocol) {
-	case "h2":
-		TLSConfig.NextProtos = []string{"h2"} // https://www.iana.org/assignments/tls-extensiontype-values/tls-extensiontype-values.xhtml#alpn-protocol-ids
-		protocols := new(http.Protocols)
-		protocols.SetHTTP2(true)
-		transport = &http.Transport{
-			TLSClientConfig: TLSConfig,
-			Protocols:       protocols,
-		}
-	case "h2c":
-		protocols := new(http.Protocols)
-		protocols.SetUnencryptedHTTP2(true)
-		transport = &http.Transport{Protocols: protocols}
-	case "https":
-		TLSConfig.NextProtos = []string{"http/1.1"} // https://www.iana.org/assignments/tls-extensiontype-values/tls-extensiontype-values.xhtml#alpn-protocol-ids
-		transport = &http.Transport{
-			TLSClientConfig: TLSConfig,
-			MaxIdleConns:    10,
-			Proxy:           proxyFunc,
-			IdleConnTimeout: 1 * time.Nanosecond,
-		}
-	case "http":
-		transport = &http.Transport{
-			MaxIdleConns:    10,
-			Proxy:           proxyFunc,
-			IdleConnTimeout: 1 * time.Nanosecond,
-		}
-	default:
-		return nil, fmt.Errorf("%s is not a valid client protocol", protocol)
-	}
-	return &http.Client{Transport: transport}, nil
 }
 
 // Deconstruct takes in a byte array that is unmarshalled from a JSON structure to Mythic structure, and
@@ -1236,50 +1171,6 @@ func (client *Client) convertTasksToJobs(tasks []Task) (messages.Base, error) {
 	base.Payload = returnJobs
 
 	return base, nil
-}
-
-// getProxy returns a proxy function for the passed in protocol and proxy URL if any
-// Reads the HTTP_PROXY and HTTPS_PROXY environment variables if no proxy URL was passed in
-func getProxy(protocol string, proxyURL string) (func(*http.Request) (*url.URL, error), error) {
-	cli.Message(cli.DEBUG, "Entering into clients.http.getProxy()...")
-	cli.Message(cli.DEBUG, fmt.Sprintf("Protocol: %s, Proxy: %s", protocol, proxyURL))
-
-	// The HTTP/2 protocol does not support proxies
-	if strings.ToLower(protocol) != "http" && strings.ToLower(protocol) != "https" {
-		if proxyURL != "" {
-			return nil, fmt.Errorf("clients/http.getProxy(): %s protocol does not support proxies; use http or https protocol", protocol)
-		}
-		cli.Message(cli.DEBUG, fmt.Sprintf("clients/http.getProxy(): %s protocol does not support proxies, continuing without proxy (if any)", protocol))
-		return nil, nil
-	}
-
-	var proxy func(*http.Request) (*url.URL, error)
-
-	if proxyURL != "" {
-		rawURL, errProxy := url.Parse(proxyURL)
-		if errProxy != nil {
-			return nil, fmt.Errorf("there was an error parsing the proxy string:\n%s", errProxy.Error())
-		}
-		cli.Message(cli.DEBUG, fmt.Sprintf("Parsed Proxy URL: %+v", rawURL))
-		proxy = http.ProxyURL(rawURL)
-		return proxy, nil
-	}
-
-	// Check for, and use, HTTP_PROXY, HTTPS_PROXY and NO_PROXY environment variables
-	var p string
-	switch strings.ToLower(protocol) {
-	case "http":
-		p = os.Getenv("HTTP_PROXY")
-	case "https":
-		p = os.Getenv("HTTPS_PROXY")
-	}
-
-	if p != "" {
-		cli.Message(cli.NOTE,
-			fmt.Sprintf("Using proxy from environment variables for protocol %s: %s", protocol, p))
-		proxy = http.ProxyFromEnvironment
-	}
-	return proxy, nil
 }
 
 // selectIP identifies a single IP address to associate with the agent from all interfaces on the host.
