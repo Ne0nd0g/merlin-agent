@@ -46,7 +46,8 @@ func TestStoredMessageIsNextPeriodicCheckIn(t *testing.T) {
 func TestMythicJA3RecoveryUsesOriginalTaskIDOnce(t *testing.T) {
 	id := uuid.New()
 	s := &Service{Agent: id}
-	s.QueueJA3Recovery("task-ja3")
+	notice := "JA3 rollback: active JA3 cleared; protocol client restored"
+	s.QueueRecovery("task-ja3", notice)
 	msg := <-out
 	if msg.Type != messages.JOBS || msg.ID != id {
 		t.Fatal("recovery did not use job response path")
@@ -55,8 +56,8 @@ func TestMythicJA3RecoveryUsesOriginalTaskIDOnce(t *testing.T) {
 	if !ok || len(list) != 1 || list[0].ID != "task-ja3" || list[0].AgentID != id || list[0].Type != jobs.RESULT {
 		t.Fatalf("recovery task response: %#v", msg.Payload)
 	}
-	if result, ok := list[0].Payload.(jobs.Results); !ok || result.Stdout == "" {
-		t.Fatal("recovery result has no output")
+	if result, ok := list[0].Payload.(jobs.Results); !ok || result.Stdout != notice {
+		t.Fatalf("recovery result = %#v, want the notice %q", list[0].Payload, notice)
 	}
 	if len(out) != 0 {
 		t.Fatal("recovery response was queued more than once")
