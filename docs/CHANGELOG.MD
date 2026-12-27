@@ -14,6 +14,8 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
 
 ### Fixed
 
+- Return decoded bytes from the `base64-byte` agent transform so native listener responses can pass through this configured encoding.
+
 - Send only the request URL's host name in JA3 and parrot TLS server-name extensions, without the port, and use each connection's own host when a JA3 transport is reused.
 - Return Mythic transformer decode errors instead of panicking on malformed responses; based on the fix contributed by @gak3r in merlin-agent PR #46.
 - Return an error instead of panicking when a Mythic response is empty or too short to contain the callback UUID, so one bad response counts as a failed check-in and no longer ends the agent.
