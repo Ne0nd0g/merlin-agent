@@ -587,24 +587,60 @@ func (client *Client) Set(key string, value string) (err error) {
 		client.JWT = value
 	case "parrot":
 		parrot := strings.Trim(value, "\"'")
-		if parrot != "" {
-			cli.Message(cli.NOTE, fmt.Sprintf("Set agent HTTP transport parrot to:%s", parrot))
-		} else if parrot == "" {
-			cli.Message(cli.NOTE, fmt.Sprintf("Setting agent client back to default using %s protocol", client.Protocol))
+		// The parrot client always starts TLS over TCP, so only the https and h2 protocols can use it.
+		// Refusing a non-empty name here keeps a clear-text agent (http, h2c, http3) connected.
+		if parrot != "" && client.Protocol != "https" && client.Protocol != "h2" {
+			return fmt.Errorf("clients/http.Set(): the parrot command requires the https or h2 protocol but the agent is using %s", client.Protocol)
 		}
-		client.Parrot = parrot
-		// Build HTTP client config
+		// With a JA3 active, an empty name clears only the parrot field; the JA3 selects the transport.
+		if parrot == "" && client.JA3 != "" {
+			client.Parrot = ""
+			cli.Message(cli.NOTE, "Cleared the agent parrot value; the active JA3 signature still selects the transport")
+			return nil
+		}
+		// A valid name uses the PARROT transport and replaces any active JA3. An empty name goes back to the
+		// protocol-selected transport.
+		clientType := merlinHTTP.PARROT
+		ja3 := client.JA3
+		if parrot == "" {
+			clientType = client.baseClientType
+			if clientType == merlinHTTP.UNDEFINED {
+				switch client.Protocol {
+				case "h2", "h2c":
+					clientType = merlinHTTP.HTTP2
+				case "http3":
+					clientType = merlinHTTP.HTTP3
+				default:
+					clientType = merlinHTTP.HTTP
+				}
+			}
+		} else {
+			ja3 = ""
+		}
+		// Build HTTP client config and assign nothing until the build succeeds.
 		httpConfig := merlinHTTP.Config{
-			ClientType: client.ClientType,
+			ClientType: clientType,
 			Insecure:   client.insecureTLS,
-			JA3:        client.JA3,
-			Parrot:     client.Parrot,
+			JA3:        ja3,
+			Parrot:     parrot,
 			Protocol:   client.Protocol,
 			ProxyURL:   client.Proxy,
 			ProxyUser:  client.ProxyUser,
 			ProxyPass:  client.ProxyPass,
 		}
-		client.Client, err = merlinHTTP.NewHTTPClient(httpConfig)
+		next, buildErr := merlinHTTP.NewHTTPClient(httpConfig)
+		if buildErr != nil {
+			return buildErr
+		}
+		if parrot != "" {
+			cli.Message(cli.NOTE, fmt.Sprintf("Set agent HTTP transport parrot to:%s", parrot))
+		} else {
+			cli.Message(cli.NOTE, fmt.Sprintf("Setting agent client back to default using %s protocol", client.Protocol))
+		}
+		client.Parrot = parrot
+		client.JA3 = ja3
+		client.ClientType = clientType
+		client.Client = next
 	case "paddingmax":
 		client.PaddingMax, err = strconv.Atoi(value)
 	case "secret":
