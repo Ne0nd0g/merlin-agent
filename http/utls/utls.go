@@ -260,11 +260,11 @@ func JA3toClientHello(ja3 string) (*tls.ClientHelloSpec, error) {
 // https://github.com/refraction-networking/utls/blob/8e1e65eb22d21c635523a31ec2bcb8730991aaad/u_common.go#L150
 func ParrotStringToClientHelloID(parrot string) (clientHello tls.ClientHelloID, err error) {
 	switch strings.ToLower(parrot) {
-	// Valid options are tied to uTLS version 1.1.5
+	// Valid options are tied to uTLS version 1.8.2. HelloCustom is omitted on purpose: it is an empty template
+	// that the agent never fills in, so it cannot complete a handshake. The PSK ClientHelloIDs are also omitted
+	// because uTLS does not fully support PSK.
 	case strings.ToLower("HelloGolang"):
 		clientHello = tls.HelloGolang
-	case strings.ToLower("HelloCustom"):
-		clientHello = tls.HelloCustom
 	case strings.ToLower("HelloRandomized"):
 		clientHello = tls.HelloRandomized
 	case strings.ToLower("HelloRandomizedALPN"):
@@ -287,6 +287,8 @@ func ParrotStringToClientHelloID(parrot string) (clientHello tls.ClientHelloID, 
 		clientHello = tls.HelloFirefox_102
 	case strings.ToLower("HelloFirefox_105"):
 		clientHello = tls.HelloFirefox_105
+	case strings.ToLower("HelloFirefox_120"):
+		clientHello = tls.HelloFirefox_120
 	case strings.ToLower("HelloChrome_Auto"):
 		clientHello = tls.HelloChrome_Auto
 	case strings.ToLower("HelloChrome_58"):
@@ -307,6 +309,18 @@ func ParrotStringToClientHelloID(parrot string) (clientHello tls.ClientHelloID, 
 		clientHello = tls.HelloChrome_100
 	case strings.ToLower("HelloChrome_102"):
 		clientHello = tls.HelloChrome_102
+	case strings.ToLower("HelloChrome_106_Shuffle"):
+		clientHello = tls.HelloChrome_106_Shuffle
+	case strings.ToLower("HelloChrome_115_PQ"):
+		clientHello = tls.HelloChrome_115_PQ
+	case strings.ToLower("HelloChrome_120"):
+		clientHello = tls.HelloChrome_120
+	case strings.ToLower("HelloChrome_120_PQ"):
+		clientHello = tls.HelloChrome_120_PQ
+	case strings.ToLower("HelloChrome_131"):
+		clientHello = tls.HelloChrome_131
+	case strings.ToLower("HelloChrome_133"):
+		clientHello = tls.HelloChrome_133
 	case strings.ToLower("HelloIOS_Auto"):
 		clientHello = tls.HelloIOS_Auto
 	case strings.ToLower("HelloIOS_11_1"):
