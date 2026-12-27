@@ -9,12 +9,18 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
 ### Changed
 
 - Run the vet, test, vulnerability, lint, security and CodeQL checks on the Mythic client, which CI skipped because it needs the `mythic` build tag.
+- Make the `parrot` command take effect: a valid browser name now switches the live TLS client and replaces an active JA3 signature.
+- Refresh the uTLS parrot browser name list for uTLS v1.8.2, adding `HelloChrome_106_Shuffle`, `HelloChrome_115_PQ`, `HelloChrome_120`, `HelloChrome_120_PQ`, `HelloChrome_131`, `HelloChrome_133` and `HelloFirefox_120`, and dropping the unusable `HelloCustom` template.
 
 ### Fixed
 
 - Return Mythic transformer decode errors instead of panicking on malformed responses; based on the fix contributed by @gak3r in merlin-agent PR #46.
 - Return an error instead of panicking when a Mythic response is empty or too short to contain the callback UUID, so one bad response counts as a failed check-in and no longer ends the agent.
 - Apply an operator-issued JA3 signature to the TLS client and restore the protocol client after the configured consecutive failed sends (three by default, or disabled with zero). Preserve queued results through recovery, report it on the original Mythic JA3 task, and leave startup JA3 settings outside this policy.
+- Stop the `parrot` command from crashing the Mythic agent or silently doing nothing on the Merlin agent. Build the new transport before replacing the working one, reject an unknown name without disturbing the client, restore the protocol client on an empty name, and refuse a name on a protocol that cannot carry the parrot client.
+- Apply the `PARROT` and `JA3` build-time settings to the compiled agent, which the Makefile linker flags and the `-parrot` flag default previously dropped.
+- Restore the Windows WinHTTP transport when the Mythic client clears or rolls back a JA3 signature, instead of leaving the payload on Go's HTTP client.
+- Roll back a parrot that cannot connect, returning the agent to its protocol's default client after three failed sends (or the max-retry limit if lower) and reporting it on the originating Mythic `parrot` task.
 
 ### Security
 
