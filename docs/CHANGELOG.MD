@@ -19,6 +19,8 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
 - Apply an operator-issued JA3 signature to the TLS client and restore the protocol client after the configured consecutive failed sends (three by default, or disabled with zero). Preserve queued results through recovery, report it on the original Mythic JA3 task, and leave startup JA3 settings outside this policy.
 - Stop the `parrot` command from crashing the Mythic agent or silently doing nothing on the Merlin agent. Build the new transport before replacing the working one, reject an unknown name without disturbing the client, restore the protocol client on an empty name, and refuse a name on a protocol that cannot carry the parrot client.
 - Apply the `PARROT` and `JA3` build-time settings to the compiled agent, which the Makefile linker flags and the `-parrot` flag default previously dropped.
+- Ignore a startup or build-time parrot on a protocol other than `https` or `h2` and start with that protocol's client, instead of sending TLS to a server that cannot answer it.
+- Clear the agent's parrot value together with its JA3 signature, because `ja3 ""` returns the agent to its protocol's default client.
 - Restore the Windows WinHTTP transport when the Mythic client clears or rolls back a JA3 signature, instead of leaving the payload on Go's HTTP client.
 - Roll back a parrot that cannot connect, returning the agent to its protocol's default client after three failed sends (or the max-retry limit if lower) and reporting it on the originating Mythic `parrot` task.
 

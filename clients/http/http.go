@@ -241,7 +241,13 @@ func New(config Config) (*Client, error) {
 	if client.JA3 != "" {
 		client.ClientType = merlinHTTP.JA3
 	} else if client.Parrot != "" {
-		client.ClientType = merlinHTTP.PARROT
+		if client.Protocol == "https" || client.Protocol == "h2" {
+			client.ClientType = merlinHTTP.PARROT
+		} else {
+			// The parrot client always starts TLS over TCP, so on any other protocol it could never reach the server
+			cli.Message(cli.WARN, fmt.Sprintf("clients/http.New(): ignoring parrot %s because it requires the https or h2 protocol but the agent is using %s", client.Parrot, client.Protocol))
+			client.Parrot = ""
+		}
 	}
 
 	// Build HTTP client config
@@ -580,6 +586,10 @@ func (client *Client) Set(key string, value string) (err error) {
 			cli.Message(cli.NOTE, fmt.Sprintf("Setting agent client back to default using %s protocol", client.Protocol))
 		}
 		client.JA3 = ja3String
+		if ja3String == "" {
+			// The protocol-selected transport is back in use, so an earlier parrot is no longer active
+			client.Parrot = ""
+		}
 		client.ClientType = clientType
 		client.Client = next
 	case "jwt":
