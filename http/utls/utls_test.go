@@ -21,11 +21,16 @@ along with Merlin.  If not, see <http://www.gnu.org/licenses/>.
 package utls
 
 import (
+	"crypto/tls"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 )
 
 // deterministicNames are the parrot names whose ClientHello is fixed, so a single handshake proves the name works.
@@ -111,5 +116,175 @@ func TestParrotNamesRefused(t *testing.T) {
 func TestParrotNamesCaseInsensitive(t *testing.T) {
 	if _, err := ParrotStringToClientHelloID(strings.ToLower("HelloChrome_133")); err != nil {
 		t.Fatalf("lowercase name rejected: %v", err)
+	}
+}
+
+// serverNameProbe observes the ClientHello at the TLS server and tunnels named
+// destinations through a local proxy without relying on external DNS.
+func serverNameProbe(t *testing.T) (*httptest.Server, *url.URL, <-chan string, <-chan string) {
+	t.Helper()
+	names := make(chan string, 16)
+	connectTargets := make(chan string, 16)
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Connection", "close")
+		_, _ = io.WriteString(w, "ok")
+	}))
+	server.TLS = &tls.Config{GetConfigForClient: func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+		names <- hello.ServerName
+		return nil, nil
+	}}
+	server.StartTLS()
+	t.Cleanup(server.Close)
+
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		connectTargets <- req.Host
+		upstream, err := net.Dial("tcp", server.Listener.Addr().String())
+		if err != nil {
+			t.Errorf("proxy dial: %v", err)
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		client, buffered, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			_ = upstream.Close()
+			t.Errorf("proxy hijack: %v", err)
+			return
+		}
+		defer func() { _ = client.Close(); _ = upstream.Close() }()
+		if _, err = buffered.WriteString("HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
+			t.Errorf("proxy response: %v", err)
+			return
+		}
+		if err = buffered.Flush(); err != nil {
+			t.Errorf("proxy flush: %v", err)
+			return
+		}
+		var copyDone sync.WaitGroup
+		copyDone.Add(1)
+		go func() {
+			defer copyDone.Done()
+			_, _ = io.Copy(upstream, buffered)
+		}()
+		_, _ = io.Copy(client, upstream)
+		_ = client.Close()
+		_ = upstream.Close()
+		copyDone.Wait()
+	}))
+	t.Cleanup(proxy.Close)
+	proxyURL, err := url.Parse(proxy.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return server, proxyURL, names, connectTargets
+}
+
+func observedServerName(t *testing.T, transport *Transport, target string, names <-chan string) string {
+	t.Helper()
+	client := &http.Client{Transport: transport, Timeout: 5 * time.Second}
+	response, err := client.Get(target)
+	if err != nil {
+		t.Fatalf("request to %s failed: %v", target, err)
+	}
+	if response != nil {
+		_ = response.Body.Close()
+	}
+	select {
+	case name := <-names:
+		return name
+	case <-time.After(5 * time.Second):
+		t.Fatalf("no ClientHello observed for %s", target)
+		return ""
+	}
+}
+
+func TestServerNameJA3UsesEachRequestHost(t *testing.T) {
+	_, proxyURL, names, targets := serverNameProbe(t)
+	proxy := func(*http.Request) (*url.URL, error) { return proxyURL, nil }
+	const ja3 = "771,49195-49199-47,0-10-11-13,23-24,0"
+	first, err := NewTransportFromJA3(ja3, true, proxy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := NewTransportFromJA3(ja3, true, proxy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, row := range []struct {
+		transport *Transport
+		host      string
+	}{
+		{first, "mythic.check.test:18483"},
+		{first, "rotated.check.test:18484"},
+		{second, "another.check.test:18485"},
+	} {
+		got := observedServerName(t, row.transport, "https://"+row.host+"/", names)
+		want := strings.Split(row.host, ":")[0]
+		if got != want {
+			t.Errorf("SNI for %s = %q; want %q", row.host, got, want)
+		}
+		select {
+		case target := <-targets:
+			if target != row.host {
+				t.Errorf("CONNECT target = %q; want %q", target, row.host)
+			}
+		default:
+			t.Errorf("no CONNECT target observed for %s", row.host)
+		}
+	}
+}
+
+func TestServerNameParrotUsesRequestHost(t *testing.T) {
+	_, proxyURL, names, targets := serverNameProbe(t)
+	proxy := func(*http.Request) (*url.URL, error) { return proxyURL, nil }
+	transport, err := NewTransportFromParrot("HelloFirefox_120", true, proxy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, host := range []string{"parrot.check.test:18483", "next.check.test:18484"} {
+		got := observedServerName(t, transport, "https://"+host+"/", names)
+		want := strings.Split(host, ":")[0]
+		if got != want {
+			t.Errorf("SNI for %s = %q; want %q", host, got, want)
+		}
+		if target := <-targets; target != host {
+			t.Errorf("CONNECT target = %q; want %q", target, host)
+		}
+	}
+}
+
+func TestServerNameIPLiteralHasNoSNI(t *testing.T) {
+	server, proxyURL, names, targets := serverNameProbe(t)
+	const ja3 = "771,49195-49199-47,0-10-11-13,23-24,0"
+	ja3Transport, err := NewTransportFromJA3(ja3, true, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parrotTransport, err := NewTransportFromParrot("HelloFirefox_120", true, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, transport := range []*Transport{ja3Transport, parrotTransport} {
+		if got := observedServerName(t, transport, server.URL, names); got != "" {
+			t.Errorf("SNI for bare IP URL %s = %q; want empty", server.URL, got)
+		}
+	}
+
+	proxy := func(*http.Request) (*url.URL, error) { return proxyURL, nil }
+	proxyJA3, err := NewTransportFromJA3(ja3, true, proxy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxyParrot, err := NewTransportFromParrot("HelloFirefox_120", true, proxy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const ipv6Target = "[::1]:18483"
+	for _, transport := range []*Transport{proxyJA3, proxyParrot} {
+		if got := observedServerName(t, transport, "https://"+ipv6Target+"/", names); got != "" {
+			t.Errorf("SNI for IPv6 URL = %q; want empty", got)
+		}
+		if target := <-targets; target != ipv6Target {
+			t.Errorf("CONNECT target = %q; want %q", target, ipv6Target)
+		}
 	}
 }

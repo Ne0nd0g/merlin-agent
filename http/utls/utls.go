@@ -72,7 +72,6 @@ import (
 // tlsExtensions is a TLSExtension objects associated with their extension number
 // https://www.iana.org/assignments/tls-extensiontype-values/tls-extensiontype-values.xhtml#tls-extensiontype-values-1
 var tlsExtensions = map[string]tls.TLSExtension{
-	"0": &tls.SNIExtension{},
 	"5": &tls.StatusRequestExtension{},
 	// These are applied later
 	// "10": &tls.SupportedCurvesExtension{...}
@@ -243,9 +242,16 @@ func JA3toClientHello(ja3 string) (*tls.ClientHelloSpec, error) {
 	// Parse SSLExtension
 	// Needs to happen AFTER elliptic curve data is added to the global extension map
 	for _, e := range extensions {
-		extension, ok := tlsExtensions[e]
-		if !ok {
-			return nil, fmt.Errorf("ja3transport: TLS extension %s does not exist in package extension map", e)
+		var extension tls.TLSExtension
+		if e == "0" {
+			// The server name belongs to this spec, not to the package-level map.
+			extension = &tls.SNIExtension{}
+		} else {
+			var ok bool
+			extension, ok = tlsExtensions[e]
+			if !ok {
+				return nil, fmt.Errorf("ja3transport: TLS extension %s does not exist in package extension map", e)
+			}
 		}
 		// Add SSLExtensions to ClientHelloSpec structure
 		clientHello.Extensions = append(clientHello.Extensions, extension)
@@ -497,14 +503,23 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 func (t *Transport) tlsConnect(conn net.Conn, req *http.Request) (*tls.UConn, error) {
 	t.mu.RLock()
 	config := &tls.Config{
-		ServerName:         req.URL.Host,
+		ServerName:         req.URL.Hostname(),
 		InsecureSkipVerify: t.tr1.TLSClientConfig.InsecureSkipVerify,
 	}
 
 	tlsConn := tls.UClient(conn, config, t.clientHello)
 	// Apply the custom TLS configuration to the connection if it exists
 	if t.clientHelloSpec != nil {
-		err := tlsConn.ApplyPreset(t.clientHelloSpec)
+		// ApplyPreset fills SNI on the extension object itself and keeps that
+		// object for the handshake. Give each connection its own SNI extension.
+		spec := *t.clientHelloSpec
+		spec.Extensions = append([]tls.TLSExtension(nil), spec.Extensions...)
+		for i, extension := range spec.Extensions {
+			if _, ok := extension.(*tls.SNIExtension); ok {
+				spec.Extensions[i] = &tls.SNIExtension{}
+			}
+		}
+		err := tlsConn.ApplyPreset(&spec)
 		if err != nil {
 			t.mu.RUnlock()
 			return nil, fmt.Errorf("there was an error applying the uTLS ClientHelloSpec: %s", err)
