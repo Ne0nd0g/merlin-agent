@@ -33,7 +33,6 @@ import (
 	"fmt"
 	"io"
 	rand2 "math/rand"
-	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -44,9 +43,6 @@ import (
 
 	// 3rd Party
 	"github.com/google/uuid"
-
-	// X-Packages
-	"golang.org/x/net/http2"
 
 	// Merlin Message
 	messages "github.com/Ne0nd0g/merlin-message"
@@ -388,6 +384,7 @@ func (client *Client) Send(m messages.Base) (returnMessages []messages.Base, err
 
 	// Set the message padding
 	if client.PaddingMax > 0 {
+		// #nosec G404 -- Random number does not impact security
 		m.Padding = core.RandStringBytesMaskImprSrc(rand2.Intn(client.PaddingMax))
 	}
 	cli.Message(cli.DEBUG, fmt.Sprintf("Added message padding size: %d", len(m.Padding)))
@@ -619,16 +616,16 @@ func getClient(protocol string, proxyURL string, ja3 string, parrot string, inse
 	switch strings.ToLower(protocol) {
 	case "h2":
 		TLSConfig.NextProtos = []string{"h2"} // https://www.iana.org/assignments/tls-extensiontype-values/tls-extensiontype-values.xhtml#alpn-protocol-ids
-		transport = &http2.Transport{
+		protocols := new(http.Protocols)
+		protocols.SetHTTP2(true)
+		transport = &http.Transport{
 			TLSClientConfig: TLSConfig,
+			Protocols:       protocols,
 		}
 	case "h2c":
-		transport = &http2.Transport{
-			AllowHTTP: true,
-			DialTLS: func(network, addr string, cfg *tls.Config) (net.Conn, error) {
-				return net.Dial(network, addr)
-			},
-		}
+		protocols := new(http.Protocols)
+		protocols.SetUnencryptedHTTP2(true)
+		transport = &http.Transport{Protocols: protocols}
 	case "https":
 		TLSConfig.NextProtos = []string{"http/1.1"} // https://www.iana.org/assignments/tls-extensiontype-values/tls-extensiontype-values.xhtml#alpn-protocol-ids
 		transport = &http.Transport{
@@ -929,7 +926,7 @@ func (client *Client) Construct(m messages.Base) ([]byte, error) {
 
 					downloadMessage.Type = DownloadSend
 					downloadMessage.Payload = ctr
-					resp, err = client.Send(downloadMessage)
+					_, err = client.Send(downloadMessage)
 					if err != nil {
 						return []byte{}, fmt.Errorf("there was an error sending the mythic FileDownload:DownloadSend message to the server: %s", err)
 					}
