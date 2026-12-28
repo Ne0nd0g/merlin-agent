@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
 
 ### Fixed
 
+- Use the payload's explicit HTTP proxy for Windows WinHTTP requests, while retaining automatic Windows proxy selection when the payload leaves it empty.
 - Return decoded bytes from the `base64-byte` agent transform so native listener responses can pass through this configured encoding.
 
 - Send only the request URL's host name in JA3 and parrot TLS server-name extensions, without the port, and use each connection's own host when a JA3 transport is reused.

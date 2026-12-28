@@ -9,8 +9,8 @@ github.com/Ne0nd0g/merlin-message v1.4.0 h1:vva3J89ZoMv28LqZm5pHIWGH9IEpp0fXLGkG
 github.com/Ne0nd0g/merlin-message v1.4.0/go.mod h1:lGsAP7uYbC0AOmlVyi+ZtiAS1N57lqqqppgVRFvNgmA=
 github.com/Ne0nd0g/npipe v1.1.1 h1:kAlWGT/O5q+5RlzsB/629Xvd2YWJUcp22RXMwRIWcFU=
 github.com/Ne0nd0g/npipe v1.1.1/go.mod h1:ul0D+vfZJ95/+/xwbzY5+clEUrRVuUcY8Sg0X3h99I4=
-github.com/Ne0nd0g/winhttp v1.0.1 h1:ltilMX306jUuuz4v4vZ++vnPA/ztxmC4m3zxCHXajYE=
-github.com/Ne0nd0g/winhttp v1.0.1/go.mod h1:+9kU0Gwtsv2zghP/jGRyeo3omFgbf6FkDGwNwaWsWOc=
+github.com/Ne0nd0g/winhttp v1.0.2 h1:c/v4YeVUT1Sujf3Hy57AkitwhdAdYjM53AQgV8TggX4=
+github.com/Ne0nd0g/winhttp v1.0.2/go.mod h1:7MAA8W8vfWAS2h4/TZxfz2evoEYjiSyXuDzwsM3Pzk0=
 github.com/andybalholm/brotli v1.2.7 h1:UgafRPGMam5ySHfRkhthMqOFA6IFoeF3D7mWIDLjG5A=
 github.com/andybalholm/brotli v1.2.7/go.mod h1:rzTDkvFWvIrjDXZHkuS16NPggd91W3kUSvPlQ1pLaKY=
 github.com/armon/go-socks5 v0.0.0-20160902184237-e75332964ef5 h1:0CwZNZbxp69SHPdPJAN/hZIm0C4OItdklCFmMRWYpio=

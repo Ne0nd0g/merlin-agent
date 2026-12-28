@@ -7,7 +7,7 @@ require (
 	github.com/Ne0nd0g/go-clr v1.0.4
 	github.com/Ne0nd0g/merlin-message v1.4.0
 	github.com/Ne0nd0g/npipe v1.1.1
-	github.com/Ne0nd0g/winhttp v1.0.1
+	github.com/Ne0nd0g/winhttp v1.0.2
 	github.com/armon/go-socks5 v0.0.0-20160902184237-e75332964ef5
 	github.com/cretz/gopaque v0.1.0
 	github.com/fatih/color v1.19.0

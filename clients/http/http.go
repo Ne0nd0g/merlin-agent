@@ -118,7 +118,7 @@ type Config struct {
 // New instantiates and returns a Client constructed from the passed in Config
 func New(config Config) (*Client, error) {
 	cli.Message(cli.DEBUG, "Entering into clients.http.New()...")
-	cli.Message(cli.DEBUG, fmt.Sprintf("Config: %+v", config))
+	cli.Message(cli.DEBUG, fmt.Sprintf("Protocol: %s, client type: %s, explicit proxy: %t", config.Protocol, config.ClientType, config.Proxy != ""))
 	client := Client{
 		AgentID:     config.AgentID,
 		URL:         config.URL,
