@@ -23,7 +23,12 @@ package message
 
 import (
 	// Standard
+	"errors"
 	"fmt"
+	"github.com/Ne0nd0g/merlin-agent/v2/clients"
+	transfers "github.com/Ne0nd0g/merlin-agent/v2/services/transfer"
+	"github.com/Ne0nd0g/merlin-message/envelope"
+	"sync"
 
 	// 3rd Party
 	"github.com/google/uuid"
@@ -41,6 +46,10 @@ import (
 
 // Service is the structure used to interact with message objects
 type Service struct {
+	retryMu       sync.Mutex
+	retries       []messages.Base
+	collectionMu  sync.Mutex
+	peerTurn      bool
 	Agent         uuid.UUID
 	ClientService *client.Service
 	P2PService    *p2p.Service
@@ -69,27 +78,36 @@ func NewMessageService(agent uuid.UUID) *Service {
 // Check does not block but looks to see if there are any jobs or delegates that need to be returned to the Merlin server
 func (s *Service) Check() (msg messages.Base) {
 	cli.Message(cli.DEBUG, "services/message.Check(): entering into function")
-	// A failed send is replayed before newly completed jobs or an empty check-in.
+	// Ready retries run first; a blocked file retry leaves queued peers eligible.
+	if retry, ok := s.readyRetry(); ok {
+		return retry
+	}
 	select {
 	case msg = <-out:
 		return
 	default:
 	}
+	s.collectionMu.Lock()
+	defer s.collectionMu.Unlock()
 	msg.ID = s.Agent
-	// Check to see if there are any Jobs to be returned to the Merlin server
-	returnJobs := s.JobService.Check()
-	if len(returnJobs) > 0 {
+	msg.Type = messages.CHECKIN
+	// Separate local output and opaque peer frames, alternating when both are
+	// ready. Large ordinary output never gets a file chunk piggybacked onto it.
+	if s.peerTurn {
+		if delegates := s.P2PService.Check(); len(delegates) > 0 {
+			msg.Delegates = delegates
+			s.peerTurn = false
+			return msg
+		}
+	}
+	if ready := s.JobService.Check(); len(ready) > 0 {
 		msg.Type = messages.JOBS
-		msg.Payload = returnJobs
-	} else {
-		msg.Type = messages.CHECKIN
+		msg.Payload = ready
+		s.peerTurn = true
+		return msg
 	}
-
-	// Check to see if there are any Delegate messages from a child Agent that need to be returned to the Merlin server
-	delegates := s.P2PService.Check()
-	if len(delegates) > 0 {
-		msg.Delegates = delegates
-	}
+	msg.Delegates = s.P2PService.Check()
+	s.peerTurn = false
 	cli.Message(cli.DEBUG, fmt.Sprintf("services/message.Check(): leaving function with %+v", msg))
 	return
 }
@@ -97,9 +115,21 @@ func (s *Service) Check() (msg messages.Base) {
 // Get blocks until there is a return base message to send back to the Merlin server
 func (s *Service) Get() (msg messages.Base) {
 	cli.Message(cli.DEBUG, "services/message.Get(): entering into function")
-	msg = <-out
-	cli.Message(cli.DEBUG, fmt.Sprintf("services/message.Get(): leaving function with %+v", msg))
-	return
+	for {
+		changed := clients.HopBudget.Changes()
+		if retry, ok := s.readyRetry(); ok {
+			return retry
+		}
+		select {
+		case msg = <-out:
+			return msg
+		case <-transfers.NewService(s.Agent).Wake():
+			if ready := s.JobService.Check(); len(ready) > 0 {
+				return messages.Base{ID: s.Agent, Type: messages.JOBS, Payload: ready}
+			}
+		case <-changed:
+		}
+	}
 }
 
 // GetDelegates blocks waiting for a delegate message that needs to be returned to the Merlin server and adds it to the
@@ -142,7 +172,8 @@ func (s *Service) Handle(msg messages.Base) (err error) {
 	cli.Message(cli.SUCCESS, fmt.Sprintf("%s message type received!", msg.Type))
 
 	if msg.ID != s.Agent {
-		cli.Message(cli.WARN, fmt.Sprintf("Input message was not for this agent (%s):\n%+v", s.Agent, msg))
+		msg.Release()
+		return fmt.Errorf("message did not match this Agent")
 	}
 
 	switch msg.Type {
@@ -164,20 +195,60 @@ func (s *Service) Handle(msg messages.Base) (err error) {
 		s.JobService.AddResult(s.Agent, "", stdErr)
 	}
 
-	// If there are any Delegate messages, send them to the Handler
+	// If there are any Delegate messages, send them to the Handler.
 	if len(msg.Delegates) > 0 {
-		// Use a go routine so that P2P functions don't block the Agent from continuing
-		go s.P2PService.Handle(msg.Delegates)
+		if msg.FileBearing() {
+			// A UDP file frame can take longer to forward than the parent's
+			// check-in interval. Finish it before collecting another response
+			// so duplicate phases cannot queue behind the same peer link.
+			s.P2PService.Handle(msg.Delegates)
+		} else {
+			go s.P2PService.Handle(msg.Delegates)
+		}
 	}
 	return
 }
 
 // Store adds a Base message to the out channel to be sent back to the Merlin server
 // Used when there is an error sending a message, and it needs to be preserved
-func (s *Service) Store(msg messages.Base) {
+func (s *Service) Store(msg messages.Base) { s.store(msg, false) }
+
+// Retry retains a failed-send message outside the event channel. File retries
+// cannot prevent another peer with a reserved send allowance from making progress.
+func (s *Service) Retry(msg messages.Base) { s.store(msg, true) }
+
+func (s *Service) store(msg messages.Base, retry bool) {
 	cli.Message(cli.DEBUG, fmt.Sprintf("services/messages.Store(): Entering into function with: %+v", msg))
 	defer cli.Message(cli.DEBUG, "services/messages.Store(): Leaving function...")
-	out <- msg
+	if list, ok := msg.Payload.([]jobs.Job); ok {
+		ordinary := make([]jobs.Job, 0, len(list))
+		var retry []string
+		for _, j := range list {
+			if j.Type == jobs.TRANSFER {
+				retry = append(retry, j.ID)
+			} else {
+				ordinary = append(ordinary, j)
+			}
+		}
+		if len(retry) > 0 {
+			transfers.NewService(s.Agent).Retry(retry)
+			msg.Payload = ordinary
+			if len(ordinary) == 0 {
+				msg.Type = messages.CHECKIN
+				msg.Payload = nil
+				if len(msg.Delegates) == 0 {
+					return
+				}
+			}
+		}
+	}
+	if retry {
+		s.retryMu.Lock()
+		s.retries = append(s.retries, msg)
+		s.retryMu.Unlock()
+	} else {
+		out <- msg
+	}
 }
 
 // QueueRecovery sends one late result through Mythic's existing task response path. The stdout names the command
@@ -194,4 +265,22 @@ func (s *Service) QueueRecovery(taskID, stdout string) {
 			Payload: jobs.Results{Stdout: stdout},
 		}},
 	})
+}
+
+// readyRetry probes capacity without holding any transport or repository lock.
+func (s *Service) readyRetry() (messages.Base, bool) {
+	s.retryMu.Lock()
+	defer s.retryMu.Unlock()
+	for i, msg := range s.retries {
+		if msg.FileBearing() {
+			owner, _, err := clients.ReserveOutbound(s.ClientService.Get(), msg)
+			if errors.Is(err, envelope.ErrBusy) {
+				continue
+			}
+			owner.Release()
+		}
+		s.retries = append(s.retries[:i], s.retries[i+1:]...)
+		return msg, true
+	}
+	return messages.Base{}, false
 }

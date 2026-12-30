@@ -6,12 +6,11 @@ package commands
 
 import (
 	// Standard
-	"bytes"
-	"encoding/binary"
-	"encoding/gob"
+	"context"
 	"fmt"
+	"github.com/Ne0nd0g/merlin-agent/v2/clients"
+	clientService "github.com/Ne0nd0g/merlin-agent/v2/services/client"
 	"net"
-	"time"
 	"unsafe"
 
 	// X Packages
@@ -21,7 +20,6 @@ import (
 	"github.com/Ne0nd0g/npipe"
 
 	// Merlin
-	"github.com/Ne0nd0g/merlin-message"
 	"github.com/Ne0nd0g/merlin-message/jobs"
 
 	// Internal
@@ -52,75 +50,9 @@ func ConnectSMB(host, pipe string) (results jobs.Results) {
 		return
 	}
 
-	var n int
-	var tag uint32
-	var length uint64
-	var buff bytes.Buffer
-	for {
-		data := make([]byte, 4096)
-		// Need to have a read on the network connection for data here in this function to retrieve the linked Agent's ID so the linkedAgent structure can be stored
-		n, err = conn.Read(data)
-		if err != nil {
-			msg := fmt.Sprintf("there was an error reading data from linked agent %s: %s", address, err)
-			results.Stderr = msg
-			cli.Message(cli.WARN, msg)
-			return
-		}
-		cli.Message(cli.DEBUG, fmt.Sprintf("commands/link.ConnectSMB(): Read %d bytes from linked %s agent %s at %s", n, p2p.String(p2p.SMBBIND), address, time.Now().UTC().Format(time.RFC3339)))
-
-		// Add the bytes to the buffer
-		n, err = buff.Write(data[:n])
-		if err != nil {
-			msg := fmt.Sprintf("commands/link.ConnectSMB(): there was an error writing %d bytes from linked agent into the buffer %s: %s", n, address, err)
-			results.Stderr = msg
-			cli.Message(cli.WARN, msg)
-			return
-		}
-
-		// If this is the first read on the connection determine the tag and data length
-		if tag == 0 {
-			// Ensure we have enough data to read the tag/type which is 4-bytes
-			if buff.Len() < 4 {
-				cli.Message(cli.DEBUG, fmt.Sprintf("commands/link.ConnectSMB(): Need at least 4 bytes in the buffer to read the Type/Tag for TLV but only have %d", buff.Len()))
-				continue
-			}
-			tag = binary.BigEndian.Uint32(data[:4])
-			if tag != 1 {
-				msg := fmt.Sprintf("commands/link.ConnectSMB(): Expected a type/tag value of 1 for TLV but got %d", tag)
-				results.Stderr = msg
-				cli.Message(cli.WARN, msg)
-				return
-			}
-		}
-
-		if length == 0 {
-			// Ensure we have enough data to read the Length from TLV which is 8-bytes plus the 4-byte tag/type size
-			if buff.Len() < 12 {
-				cli.Message(cli.DEBUG, fmt.Sprintf("command/link.ConnectSMB(): Need at least 12 bytes in the buffer to read the Length for TLV but only have %d", buff.Len()))
-				continue
-			}
-			length = binary.BigEndian.Uint64(data[4:12])
-		}
-
-		// If we've read all the data according to the length provided in TLV, then break the for loop
-		// Type/Tag size is 4-bytes, Length size is 8-bytes for TLV
-		if uint64(buff.Len()) == length+4+8 {
-			cli.Message(cli.DEBUG, fmt.Sprintf("command/link.ConnectSMB(): Finished reading data length of %d bytes into the buffer and moving forward to deconstruct the data", length))
-			break
-		} else {
-			cli.Message(cli.DEBUG, fmt.Sprintf("command/link.ConnectSMB(): Read %d of %d bytes into the buffer", buff.Len(), length+4+8))
-		}
-	}
-	cli.Message(cli.NOTE, fmt.Sprintf("Read %d bytes from linked %s agent %s at %s", buff.Len(), p2p.String(p2p.SMBBIND), address, time.Now().UTC().Format(time.RFC3339)))
-
-	// Decode GOB from server response into Base
-	var msg messages.Delegate
-	// First 4-bytes are for the Type/Tag, next 8-bytes are for the Length in TLV
-	reader := bytes.NewReader(buff.Bytes()[12:])
-
-	errD := gob.NewDecoder(reader).Decode(&msg)
-	if errD != nil {
-		err = fmt.Errorf("there was an error decoding the gob message: %s", errD)
+	msg, readErr := clients.ReadDelegate(context.Background(), clientService.NewClientService().Get(), conn, false)
+	if readErr != nil {
+		results.Stderr = readErr.Error()
 		return
 	}
 

@@ -25,10 +25,13 @@ import (
 	"bufio"
 	"flag"
 	"fmt"
+	transfers "github.com/Ne0nd0g/merlin-agent/v2/services/transfer"
 	"io"
 	"os"
+	"os/signal"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	// 3rd Party
@@ -329,6 +332,17 @@ func main() {
 			os.Exit(1)
 		}
 	}
+
+	shutdown := make(chan os.Signal, 1)
+	signal.Notify(shutdown, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(shutdown)
+	go func() {
+		<-shutdown
+		if err := transfers.Stop(); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+		}
+		os.Exit(0)
+	}()
 
 	// Start the agent
 	run.Run(a, client)

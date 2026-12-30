@@ -37,6 +37,7 @@ import (
 
 	// Merlin
 	"github.com/Ne0nd0g/merlin-message"
+	"github.com/Ne0nd0g/merlin-message/acceptance"
 
 	// Internal
 	"github.com/Ne0nd0g/merlin-agent/v2/cli"
@@ -109,21 +110,24 @@ func (s *Service) GetDelegates() []messages.Delegate {
 	return []messages.Delegate{delegate}
 }
 
-// Check does not block and returns all delegate messages in the out channel, if any
-func (s *Service) Check() (delegates []messages.Delegate) {
-	for {
-		if len(out) > 0 {
-			delegate := <-out
-			delegates = append(delegates, delegate)
-		} else {
-			break
-		}
+// Check selects one opaque peer frame per ordinary exchange. Queue ownership
+// stays attached until the outer send succeeds; unrelated peers remain FIFO.
+func (s *Service) Check() []messages.Delegate {
+	select {
+	case d := <-out:
+		return []messages.Delegate{d}
+	default:
+		return nil
 	}
-	return
 }
 
 // Handle takes in a list of incoming Delegate messages to this parent Agent and sends it to the child or linked Agent
 func (s *Service) Handle(delegates []messages.Delegate) {
+	defer func() {
+		for _, d := range delegates {
+			d.Release()
+		}
+	}()
 	cli.Message(cli.DEBUG, fmt.Sprintf("services/p2p.Handle(): entering into function with %d delegate messages", len(delegates)))
 	defer cli.Message(cli.DEBUG, "services/p2p.Handle(): exiting function")
 
@@ -134,21 +138,18 @@ func (s *Service) Handle(delegates []messages.Delegate) {
 			cli.Message(cli.WARN, err.Error())
 			continue
 		}
+		if delegate.FileBearing() {
+			acceptance.Event("parent-forward-start", int64(len(delegate.Payload)), int64(link.Type()))
+		}
 		// Lock the link so other go routines don't try to write to it at the same time causing the child to receive packets out of order
 		link.Lock()
 
-		// Tag/Type, Length, Value (TLV)
-		// Determine the message type, which is static right now
-		// uint is 32-bits (4 bytes)
-		tag := make([]byte, 4)
-		binary.BigEndian.PutUint32(tag, uint32(1))
-		// Going for uint64 (8 bytes)
-		length := make([]byte, 8)
-		binary.BigEndian.PutUint64(length, uint64(len(delegate.Payload)))
-		// Prepend the data length
-		delegate.Payload = append(length, delegate.Payload...)
-		// Prepend the data type/tag
-		delegate.Payload = append(tag, delegate.Payload...)
+		// Preserve the existing TLV with one exact-capacity owned copy.
+		framed := make([]byte, 12+len(delegate.Payload))
+		binary.BigEndian.PutUint32(framed[:4], 1)
+		binary.BigEndian.PutUint64(framed[4:12], uint64(len(delegate.Payload)))
+		copy(framed[12:], delegate.Payload)
+		delegate.Payload = framed
 
 		var n int
 		sleep := time.Millisecond * 30
@@ -235,6 +236,9 @@ func (s *Service) Handle(delegates []messages.Delegate) {
 			link.Unlock()
 			s.Delete(link.ID())
 			break
+		}
+		if delegate.FileBearing() {
+			acceptance.Event("parent-forward-end", int64(len(delegate.Payload)), int64(link.Type()))
 		}
 		cli.Message(cli.NOTE, fmt.Sprintf("Wrote %d bytes to the linked agent %s at %s at %s\n", len(delegate.Payload), delegate.Agent, link.Remote(), time.Now().UTC().Format(time.RFC3339)))
 		// Without a delay, synchronous connections can send multiple messages so fast that receiver thinks it is one message

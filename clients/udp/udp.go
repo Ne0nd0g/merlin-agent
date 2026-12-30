@@ -24,13 +24,16 @@ along with Merlin.  If not, see <http://www.gnu.org/licenses/>.
 package udp
 
 import (
+	"io"
 	// Standard
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/gob"
 	"fmt"
+	fileEnvelope "github.com/Ne0nd0g/merlin-agent/v2/clients"
 	"math"
 	"math/rand"
 	"net"
@@ -382,7 +385,7 @@ func (client *Client) Construct(msg messages.Base) (data []byte, err error) {
 // Deconstruct takes in data returned from the server and runs all the Agent's transforms on it until
 // a messages.Base structure is returned. The key is used for decryption transforms
 func (client *Client) Deconstruct(data []byte) (messages.Base, error) {
-	cli.Message(cli.DEBUG, fmt.Sprintf("clients/udp.Deconstruct(): entering into function with message: %+v", data))
+	cli.Message(cli.DEBUG, fmt.Sprintf("Transfer envelope bytes: %d", len(data)))
 	//fmt.Printf("Deconstructing %d bytes with key: %x\n", len(data), client.secret)
 	for _, transform := range client.transformers {
 		//fmt.Printf("Transformer %T: %+v\n", transform, transform)
@@ -441,99 +444,26 @@ func (client *Client) Listen() (returnMessages []messages.Base, err error) {
 		cli.Message(cli.NOTE, fmt.Sprintf("Listening for incoming messages from %s on %s at %s...", client.connection.RemoteAddr(), client.connection.LocalAddr(), time.Now().UTC().Format(time.RFC3339)))
 	}
 
-	readTimeout := time.Minute * 5
-	var n int
-	var tag uint32
-	var length uint64
-	var buff bytes.Buffer
-	for {
-		respData := make([]byte, MaxSize)
-		switch client.mode {
-		case BIND:
-			n, client.client, err = client.listener.ReadFrom(respData)
-		case REVERSE:
-			err = client.connection.SetReadDeadline(time.Now().Add(readTimeout))
-			if err != nil {
-				cli.Message(cli.DEBUG, fmt.Sprintf("clients/udp.Listen(): there was an error setting the connection read deadline to 5 minutes: %s", err))
-			}
-			n, err = client.connection.Read(respData)
-		}
-
-		// Add the bytes to the buffer
-		n, err = buff.Write(respData[:n])
-		if err != nil {
-			err = fmt.Errorf("clients/udp.Listen(): there was an error writing %d incoming bytes to the local buffer: %s", n, err)
-			client.connection = nil
-			return
-		}
-
-		// If this is the first read on the connection determine the tag and data length
-		if tag == 0 {
-			// Ensure we have enough data to read the tag/type which is 4-bytes
-			if buff.Len() < 4 {
-				cli.Message(cli.DEBUG, fmt.Sprintf("clients/udp.Listen(): Need at least 4 bytes in the buffer to read the Type/Tag for TLV but only have %d", buff.Len()))
-				continue
-			}
-			tag = binary.BigEndian.Uint32(respData[:4])
-			if tag != 1 {
-				err = fmt.Errorf("clients/udp.Listen(): Expected a type/tag value of 1 for TLV but got %d", tag)
-				client.connection = nil
-				return
+	reader := &basePacketReader{client: client}
+	msg, readErr := fileEnvelope.ReadBaseFrame(context.Background(), reader, true, func(data []byte) (messages.Base, error) {
+		msg, e := client.Deconstruct(data)
+		if e != nil {
+			if _, decodeErr := base64.StdEncoding.DecodeString(string(data)); decodeErr == nil {
+				if client.authenticated {
+					_, e = client.Send(messages.Base{ID: client.agentID, Type: messages.CHECKIN})
+				}
+				return messages.Base{}, e
 			}
 		}
-
-		if length == 0 {
-			// Ensure we have enough data to read the Length from TLV which is 8-bytes plus the 4-byte tag/type size
-			if buff.Len() < 12 {
-				cli.Message(cli.DEBUG, fmt.Sprintf("clients/udp.Listen(): Need at least 12 bytes in the buffer to read the Length for TLV but only have %d", buff.Len()))
-				continue
-			}
-			length = binary.BigEndian.Uint64(respData[4:12])
-		}
-
-		// If we've read all the data according to the length provided in TLV, then break the for loop
-		// Type/Tag size is 4-bytes, Length size is 8-bytes for TLV
-		if uint64(buff.Len()) == length+4+8 {
-			cli.Message(cli.DEBUG, fmt.Sprintf("clients/udp.Listen(): Finished reading data length of %d bytes into the buffer and moving forward to deconstruct the data", length))
-			break
-		} else {
-			cli.Message(cli.DEBUG, fmt.Sprintf("clients/udp.Listen(): Read %d of %d bytes into the buffer", buff.Len(), length))
-		}
+		return msg, e
+	})
+	if readErr != nil {
+		return nil, readErr
 	}
-	cli.Message(cli.NOTE, fmt.Sprintf("Read %d bytes from UDP connection %s at %s", buff.Len(), client.client, time.Now().UTC().Format(time.RFC3339)))
-
-	if err != nil {
-		switch err2 := err.(type) {
-		case net.Error:
-			if err2.Timeout() {
-				err = fmt.Errorf("clients/udp.Listen(): The UDP connection read time of %s was reached: %s", readTimeout, err)
-				return
-			}
-		default:
-			err = fmt.Errorf("clients/udp.Listen(): there was an error reading the message from the connection with %s: %s", client.client, err)
-		}
-		return
+	if msg.ID == uuid.Nil {
+		return nil, nil
 	}
 
-	var msg messages.Base
-	// Type/Tag size is 4-bytes, Length size is 8-bytes for a total of 12-bytes for TLV
-	msg, err = client.Deconstruct(buff.Bytes()[12:])
-	if err != nil {
-		err = fmt.Errorf("clients/udp.Listen(): there was an error deconstructing the data: %s", err)
-		cli.Message(cli.DEBUG, err.Error())
-		// See if the data was from initial link command from another agent
-		b64Data := make([]byte, base64.StdEncoding.EncodedLen(n))
-		_, errBase64 := base64.StdEncoding.Decode(b64Data, buff.Bytes()[12:])
-		if errBase64 == nil {
-			cli.Message(cli.INFO, fmt.Sprintf("Received Base64 encoded string from %s. Treating as a new connection...", client.client))
-			// Send gratuitous checkin to provide parent Agent with linked agent data
-			if client.authenticated {
-				_, err = client.Send(messages.Base{ID: client.agentID, Type: messages.CHECKIN})
-			}
-			return
-		}
-		return
-	}
 	returnMessages = append(returnMessages, msg)
 	return
 }
@@ -542,6 +472,7 @@ func (client *Client) Listen() (returnMessages []messages.Base, err error) {
 // The function also decodes and decrypts response messages and return a Merlin message structure.
 // This is where the client's logic is for communicating with the server.
 func (client *Client) Send(m messages.Base) (returnMessages []messages.Base, err error) {
+
 	cli.Message(cli.DEBUG, fmt.Sprintf("clients/udp.Send(): entering into function with message: %+v", m))
 	defer cli.Message(cli.DEBUG, fmt.Sprintf("clients/udp.Send(): exiting function with error: %v and return messages: %+v", err, returnMessages))
 
@@ -568,6 +499,11 @@ func (client *Client) Send(m messages.Base) (returnMessages []messages.Base, err
 
 	cli.Message(cli.NOTE, fmt.Sprintf("Sending %s message to %s at %s", m.Type, client.client, time.Now().UTC().Format(time.RFC3339)))
 
+	reservation, bounds, reserveErr := fileEnvelope.ReserveOutbound(client, m)
+	if reserveErr != nil {
+		return nil, reserveErr
+	}
+	defer reservation.Release()
 	// Set the message padding
 	if client.paddingMax > 0 {
 		// #nosec G404 -- Random number does not impact security
@@ -581,9 +517,10 @@ func (client *Client) Send(m messages.Base) (returnMessages []messages.Base, err
 	}
 
 	delegate := messages.Delegate{
-		Listener: client.listenerID,
-		Agent:    client.agentID,
-		Payload:  data,
+		FileTransfer: m.FileBearing(),
+		Listener:     client.listenerID,
+		Agent:        client.agentID,
+		Payload:      data,
 	}
 
 	// Convert messages.Base to gob
@@ -601,10 +538,21 @@ func (client *Client) Send(m messages.Base) (returnMessages []messages.Base, err
 	length := make([]byte, 8)
 	binary.BigEndian.PutUint64(length, uint64(delegateBytes.Len()))
 
-	// Create TLV
-	outData := append(tag, length...)
-	outData = append(outData, delegateBytes.Bytes()...)
-	cli.Message(cli.DEBUG, fmt.Sprintf("clients/udp.Send(): Added Tag: %d and Length: %d to data size of %d", tag, uint64(delegateBytes.Len()), len(outData)))
+	// Keep one exact-capacity frame and discard construction references before
+	// reducing the reservation to storage retained during the network write.
+	outData := make([]byte, 12+delegateBytes.Len())
+	copy(outData[:4], tag)
+	copy(outData[4:12], length)
+	copy(outData[12:], delegateBytes.Bytes())
+	delegate.Payload, delegateBytes = nil, nil
+	if err = fileEnvelope.CheckEncoded(m, outData, bounds); err != nil {
+		return nil, err
+	}
+	if err = m.SettleEncoding(reservation, int64(cap(outData))); err != nil {
+		return nil, err
+	}
+
+	cli.Message(cli.DEBUG, fmt.Sprintf("clients/udp.Send(): Added Tag: %d and Length: %d to data size of %d", tag, uint64(len(outData)-12), len(outData)))
 
 	// Determine number of fragments based on MaxSize
 	fragments := int(math.Ceil(float64(len(outData)) / float64(MaxSize)))
@@ -633,6 +581,12 @@ func (client *Client) Send(m messages.Base) (returnMessages []messages.Base, err
 			cli.Message(cli.DEBUG, fmt.Sprintf("clients/udp.Send(): Wrote %d bytes from %s to connection %s at %s", n, client.connection.RemoteAddr(), client.client, time.Now().UTC().Format(time.RFC3339)))
 		}
 
+		if err == nil && n != stop-start {
+			err = io.ErrShortWrite
+		}
+		if err != nil {
+			return nil, fmt.Errorf("clients/udp.Send(): write fragment: %w", err)
+		}
 		i++
 		size = size - MaxSize
 		// UDP packets seemed to get dropped if too many are sent too fast
@@ -676,6 +630,13 @@ func (client *Client) Get(key string) (value string) {
 	cli.Message(cli.DEBUG, fmt.Sprintf("clients/udp.Get(): entering into function with key: %s", key))
 	defer cli.Message(cli.DEBUG, fmt.Sprintf("clients/udp.Get(): leaving function with value: %s", value))
 	switch strings.ToLower(key) {
+	case "transforms":
+		names := make([]string, 0, len(client.transformers))
+		for _, t := range client.transformers {
+			names = append(names, t.String())
+		}
+		value = strings.Join(names, ",")
+
 	case "ja3":
 		return ""
 	case "paddingmax":
@@ -771,4 +732,31 @@ func (client *Client) Synchronous() bool {
 	default:
 		return false
 	}
+}
+
+// basePacketReader preserves datagram boundaries and binds all fragments to the
+// first sender. Existing reverse-mode idle read deadlines remain unchanged.
+type basePacketReader struct {
+	client *Client
+	remote net.Addr
+}
+
+func (r *basePacketReader) Read(p []byte) (int, error) {
+	if r.client.mode == REVERSE {
+		if err := r.client.connection.SetReadDeadline(time.Now().Add(5 * time.Minute)); err != nil {
+			return 0, err
+		}
+		return r.client.connection.Read(p)
+	}
+	n, remote, err := r.client.listener.ReadFrom(p)
+	if err != nil {
+		return n, err
+	}
+	if r.remote == nil {
+		r.remote = remote
+		r.client.client = remote
+	} else if r.remote.String() != remote.String() {
+		return 0, fmt.Errorf("interleaved peer frame sources")
+	}
+	return n, nil
 }

@@ -22,8 +22,6 @@ package commands
 
 import (
 	// Standard
-	"crypto/sha256"
-	"encoding/base64"
 	"fmt"
 	"strconv"
 
@@ -65,51 +63,36 @@ func CreateProcess(cmd jobs.Command) jobs.Results {
 	return results
 }
 
-// MiniDump is the top-level function used to receive a job and subsequently execute a Windows memory dump on the target process
-// The function returns the memory dump as a file upload to the server
-func MiniDump(cmd jobs.Command) (jobs.FileTransfer, error) {
+// MiniDump preserves the legacy exported signature as an explicit rejection.
+// Deprecated: use MiniDumpFile and hand its owned result to the transfer service.
+func MiniDump(jobs.Command) (jobs.FileTransfer, error) {
+	return jobs.FileTransfer{}, fmt.Errorf("file transfer upgrade required: use MiniDumpFile and the owned transfer service")
+}
 
-	cli.Message(cli.NOTE, "Received Minidump request")
-
-	//ensure the provided args are valid
-	if len(cmd.Args) < 2 {
-		//not enough args
-		return jobs.FileTransfer{}, fmt.Errorf("not enough arguments provided to the Minidump module to dump a process")
-
+// MiniDumpFile runs the existing producer and returns its owned file and display
+// name. The caller must hand ownership to the transfer service or clean it up.
+func MiniDumpFile(cmd jobs.Command) (path, name string, err error) {
+	if path, name, selected, err := generatedFixture(cmd); selected {
+		return path, name, err
 	}
-	process := cmd.Args[0]
+	if len(cmd.Args) < 2 {
+		return "", "", fmt.Errorf("minidump requires a process and PID")
+	}
 	pid, err := strconv.ParseInt(cmd.Args[1], 0, 32)
 	if err != nil {
-		return jobs.FileTransfer{}, fmt.Errorf("minidump module could not parse PID as an integer:%s\r\n%s", cmd.Args[1], err.Error())
-
+		return "", "", fmt.Errorf("invalid minidump PID: %w", err)
 	}
-
 	tempPath := ""
 	if len(cmd.Args) == 3 {
 		tempPath = cmd.Args[2]
 	}
-
-	// Get minidump
-	miniD, miniDumpErr := miniDump(tempPath, process, uint32(pid))
-
-	//copied and pasted from upload func, modified appropriately
-	if miniDumpErr != nil {
-		return jobs.FileTransfer{}, fmt.Errorf("there was an error executing the miniDump module:\r\n%s", miniDumpErr.Error())
+	generated, err := miniDump(tempPath, cmd.Args[0], uint32(pid))
+	if err != nil {
+		return "", "", err
 	}
-
-	fileHash := sha256.New()
-	_, errW := fileHash.Write(miniD["FileContent"].([]byte))
-	if errW != nil {
-		cli.Message(cli.WARN, fmt.Sprintf("There was an error generating the SHA256 file hash e:\r\n%s", errW.Error()))
+	path, ok := generated["FilePath"].(string)
+	if !ok || path == "" {
+		return "", "", fmt.Errorf("minidump did not return an owned file")
 	}
-
-	cli.Message(cli.NOTE, fmt.Sprintf("Uploading minidump file of size %d bytes and a SHA1 hash of %x to the server",
-		len(miniD["FileContent"].([]byte)),
-		fileHash.Sum(nil)))
-
-	return jobs.FileTransfer{
-		FileLocation: fmt.Sprintf("%s.%d.dmp", miniD["ProcName"], miniD["ProcID"]),
-		FileBlob:     base64.StdEncoding.EncodeToString(miniD["FileContent"].([]byte)),
-		IsDownload:   true,
-	}, nil
+	return path, fmt.Sprintf("%s.%d.dmp", generated["ProcName"], generated["ProcID"]), nil
 }

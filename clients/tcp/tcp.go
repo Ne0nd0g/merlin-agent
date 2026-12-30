@@ -26,10 +26,12 @@ package tcp
 import (
 	// Standard
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/gob"
 	"fmt"
+	fileEnvelope "github.com/Ne0nd0g/merlin-agent/v2/clients"
 	"io"
 	"math/rand"
 	"net"
@@ -370,7 +372,7 @@ func (client *Client) Construct(msg messages.Base) (data []byte, err error) {
 // Deconstruct takes in data returned from the server and runs all the Agent's transforms on it until
 // a messages.Base structure is returned. The key is used for decryption transforms
 func (client *Client) Deconstruct(data []byte) (messages.Base, error) {
-	cli.Message(cli.DEBUG, fmt.Sprintf("clients/tcp.Deconstruct(): entering into function with message: %+v", data))
+	cli.Message(cli.DEBUG, fmt.Sprintf("Transfer envelope bytes: %d", len(data)))
 	//fmt.Printf("Deconstructing %d bytes with key: %x\n", len(data), client.secret)
 	for _, transform := range client.transformers {
 		//fmt.Printf("Transformer %T: %+v\n", transform, transform)
@@ -439,76 +441,14 @@ func (client *Client) Listen() (returnMessages []messages.Base, err error) {
 	// Wait for the response
 	cli.Message(cli.NOTE, fmt.Sprintf("Listening for incoming messages from %s on %s at %s...", client.connection.RemoteAddr(), client.connection.LocalAddr(), time.Now().UTC().Format(time.RFC3339)))
 
-	var n int
-	var tag uint32
-	var length uint64
-	var buff bytes.Buffer
-	for {
-		respData := make([]byte, 4096)
-
-		n, err = client.connection.Read(respData)
-		cli.Message(cli.DEBUG, fmt.Sprintf("clients/tcp.Listen(): Read %d bytes from connection %s at %s", n, client.connection.RemoteAddr(), time.Now().UTC().Format(time.RFC3339)))
-		if err != nil {
-			if err == io.EOF {
-				cli.Message(cli.WARN, fmt.Sprintf("clients/tcp.Listen(): received EOF from %s, the Agent's connection has been reset", client.connection.RemoteAddr()))
-				err = nil
-				client.connection = nil
-				return
-			}
-			err = fmt.Errorf("clients/tcp.Listen(): there was an error reading the message from the connection with %s: %s", client.connection.RemoteAddr(), err)
-			client.connection = nil
-			return
+	msg, readErr := fileEnvelope.ReadBaseFrame(context.Background(), client.connection, false, client.Deconstruct)
+	if readErr != nil {
+		_ = client.connection.Close()
+		client.connection = nil
+		if readErr == io.EOF {
+			return nil, nil
 		}
-
-		// Add the bytes to the buffer
-		n, err = buff.Write(respData[:n])
-		if err != nil {
-			err = fmt.Errorf("clients/tcp.Listen(): there was an error writing %d incoming bytes to the local buffer: %s", n, err)
-			client.connection = nil
-			return
-		}
-
-		// If this is the first read on the connection determine the tag and data length
-		if tag == 0 {
-			// Ensure we have enough data to read the tag/type which is 4-bytes
-			if buff.Len() < 4 {
-				cli.Message(cli.DEBUG, fmt.Sprintf("clients/tcp.Listen(): Need at least 4 bytes in the buffer to read the Type/Tag for TLV but only have %d", buff.Len()))
-				continue
-			}
-			tag = binary.BigEndian.Uint32(respData[:4])
-			if tag != 1 {
-				err = fmt.Errorf("clients/tcp.Listen(): Expected a type/tag value of 1 for TLV but got %d", tag)
-				client.connection = nil
-				return
-			}
-		}
-
-		if length == 0 {
-			// Ensure we have enough data to read the Length from TLV which is 8-bytes plus the 4-byte tag/type size
-			if buff.Len() < 12 {
-				cli.Message(cli.DEBUG, fmt.Sprintf("clients/tcp.Listen(): Need at least 12 bytes in the buffer to read the Length for TLV but only have %d", buff.Len()))
-				continue
-			}
-			length = binary.BigEndian.Uint64(respData[4:12])
-		}
-
-		// If we've read all the data according to the length provided in TLV, then break the for loop
-		// Type/Tag size is 4-bytes, Length size is 8-bytes for TLV
-		if uint64(buff.Len()) == length+4+8 {
-			cli.Message(cli.DEBUG, fmt.Sprintf("clients/tcp.Listen(): Finished reading data length of %d bytes into the buffer and moving forward to deconstruct the data", length))
-			break
-		} else {
-			cli.Message(cli.DEBUG, fmt.Sprintf("clients/tcp.Listen(): Read %d of %d bytes into the buffer", buff.Len(), length))
-		}
-	}
-
-	cli.Message(cli.NOTE, fmt.Sprintf("Read %d bytes from TCP connection %s at %s", buff.Len(), client.connection.RemoteAddr(), time.Now().UTC().Format(time.RFC3339)))
-	var msg messages.Base
-	// Type/Tag size is 4-bytes, Length size is 8-bytes for a total of 12-bytes for TLV
-	msg, err = client.Deconstruct(buff.Bytes()[12:])
-	if err != nil {
-		err = fmt.Errorf("clients/tcp.Listen(): there was an error deconstructing the data: %s", err)
-		return
+		return nil, readErr
 	}
 
 	returnMessages = append(returnMessages, msg)
@@ -518,6 +458,7 @@ func (client *Client) Listen() (returnMessages []messages.Base, err error) {
 // Send takes in a Merlin message structure, performs any encoding or encryption, converts it to a delegate and writes it to the output stream.
 // This function DOES not wait or listen for response messages.
 func (client *Client) Send(m messages.Base) (returnMessages []messages.Base, err error) {
+
 	cli.Message(cli.DEBUG, fmt.Sprintf("clients/tcp.Send(): entering into function with Base message: %+v", m))
 	defer cli.Message(cli.DEBUG, fmt.Sprintf("clients/tcp.Send(): leaving function with error: %v and returnMessages: %+v", err, returnMessages))
 
@@ -555,6 +496,11 @@ func (client *Client) Send(m messages.Base) (returnMessages []messages.Base, err
 		cli.Message(cli.INFO, fmt.Sprintf("Authentication completed, continuing with sending held message at %s", time.Now().UTC().Format(time.RFC3339)))
 	}
 
+	reservation, bounds, reserveErr := fileEnvelope.ReserveOutbound(client, m)
+	if reserveErr != nil {
+		return nil, reserveErr
+	}
+	defer reservation.Release()
 	// Set the message padding
 	if client.paddingMax > 0 {
 		// #nosec G404 -- Random number does not impact security
@@ -568,9 +514,10 @@ func (client *Client) Send(m messages.Base) (returnMessages []messages.Base, err
 	}
 
 	delegate := messages.Delegate{
-		Listener: client.listenerID,
-		Agent:    client.agentID,
-		Payload:  data,
+		FileTransfer: m.FileBearing(),
+		Listener:     client.listenerID,
+		Agent:        client.agentID,
+		Payload:      data,
 	}
 
 	// Convert messages.Base to gob
@@ -590,14 +537,28 @@ func (client *Client) Send(m messages.Base) (returnMessages []messages.Base, err
 	length := make([]byte, 8)
 	binary.BigEndian.PutUint64(length, uint64(delegateBytes.Len()))
 
-	// Create TLV
-	outData := append(tag, length...)
-	outData = append(outData, delegateBytes.Bytes()...)
-	cli.Message(cli.DEBUG, fmt.Sprintf("clients/tcp.Send(): Added Tag: %d and Length: %d to data size of %d\n", tag, uint64(delegateBytes.Len()), len(outData)))
+	// Keep one exact-capacity frame and discard construction references before
+	// reducing the reservation to storage retained during the network write.
+	outData := make([]byte, 12+delegateBytes.Len())
+	copy(outData[:4], tag)
+	copy(outData[4:12], length)
+	copy(outData[12:], delegateBytes.Bytes())
+	delegate.Payload, delegateBytes = nil, nil
+	if err = fileEnvelope.CheckEncoded(m, outData, bounds); err != nil {
+		return nil, err
+	}
+	if err = m.SettleEncoding(reservation, int64(cap(outData))); err != nil {
+		return nil, err
+	}
+
+	cli.Message(cli.DEBUG, fmt.Sprintf("clients/tcp.Send(): Added Tag: %d and Length: %d to data size of %d\n", tag, uint64(len(outData)-12), len(outData)))
 
 	// Write the message
 	cli.Message(cli.DEBUG, fmt.Sprintf("clients/tcp.Send(): Writing message size: %d to: %s", len(outData), client.connection.RemoteAddr()))
 	n, err := client.connection.Write(outData)
+	if err == nil && n != len(outData) {
+		err = io.ErrShortWrite
+	}
 	if err != nil {
 		err = fmt.Errorf("there was an error writing the message to the connection with %s: %s", client.connection.RemoteAddr(), err)
 		return
@@ -629,6 +590,13 @@ func (client *Client) Get(key string) (value string) {
 	cli.Message(cli.DEBUG, fmt.Sprintf("clients/tcp.Get(): entering into function with key: %s", key))
 	defer cli.Message(cli.DEBUG, fmt.Sprintf("clients/tcp.Get(): leaving function with value: %s", value))
 	switch strings.ToLower(key) {
+	case "transforms":
+		names := make([]string, 0, len(client.transformers))
+		for _, t := range client.transformers {
+			names = append(names, t.String())
+		}
+		value = strings.Join(names, ",")
+
 	case "ja3":
 		return ""
 	case "paddingmax":

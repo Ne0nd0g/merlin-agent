@@ -6,14 +6,20 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
 
 ## [Unreleased]
 
+- Keep cancellation confirmed when a lost acknowledgement leaves the sender behind the receiver; preserve received-byte progress and report remote cleanup errors.
+
 ### Changed
 
+- Breaking: standalone file transfers use `merlin-file-transfer/1`; upgrade to message v1.5.0, server v2.4.0, Agent v2.7.0 and CLI v1.4.0, including every routing parent. Generated-file producers hand off an owned file instead of whole-file bytes; the existing Go module path is retained.
+- Uploads/downloads stream bounded chunks at normal sleep/jitter, report receiver-confirmed progress, retry outstanding phases, and support cancellation without overwriting an existing destination before final commit. Destination metadata is preserved; multiply linked destinations are rejected. Restart resume is not supported.
 - Run the vet, test, vulnerability, lint, security and CodeQL checks on the Mythic client, which CI skipped because it needs the `mythic` build tag.
 - Make the `parrot` command take effect: a valid browser name now switches the live TLS client and replaces an active JA3 signature.
 - Refresh the uTLS parrot browser name list for uTLS v1.8.2, adding `HelloChrome_106_Shuffle`, `HelloChrome_115_PQ`, `HelloChrome_120`, `HelloChrome_120_PQ`, `HelloChrome_131`, `HelloChrome_133` and `HelloFirefox_120`, and dropping the unusable `HelloCustom` template.
 
 ### Fixed
 
+- Keep negative-wait peer transfers moving by selecting the current phase when sending, forwarding one file frame at a time, and recovering from incomplete UDP frames without dropping the peer link.
+- Reuse ready file-transfer replies for exact phase replays so frequent check-ins do not repeatedly delay progress; contradictory duplicate data still fails.
 - Use the payload's explicit HTTP proxy for Windows WinHTTP requests, while retaining automatic Windows proxy selection when the payload leaves it empty.
 - Return decoded bytes from the `base64-byte` agent transform so native listener responses can pass through this configured encoding.
 

@@ -23,7 +23,12 @@ package run
 
 import (
 	// Standard
+	"errors"
 	"fmt"
+	transfers "github.com/Ne0nd0g/merlin-agent/v2/services/transfer"
+	"github.com/Ne0nd0g/merlin-message/acceptance"
+	"github.com/Ne0nd0g/merlin-message/envelope"
+	"github.com/Ne0nd0g/merlin-message/jobs"
 	"math/rand"
 	"os"
 	"time"
@@ -67,6 +72,9 @@ func Run(a agent.Agent, c clients.Client) {
 		// Verify the agent's kill date hasn't been exceeded
 		if (a.KillDate() != 0) && (time.Now().Unix() >= a.KillDate()) {
 			cli.Message(cli.WARN, fmt.Sprintf("agent kill date has been exceeded: %s, quitting...", time.Unix(a.KillDate(), 0).UTC().Format(time.RFC3339)))
+			if err := transfers.Stop(); err != nil {
+				cli.Message(cli.WARN, err.Error())
+			}
 			os.Exit(0)
 		}
 		// Check in
@@ -112,6 +120,9 @@ func Run(a agent.Agent, c clients.Client) {
 		// Determine if the max number of failed checkins has been reached
 		if a.Failed() >= a.MaxRetry() && a.MaxRetry() != 0 {
 			cli.Message(cli.WARN, fmt.Sprintf("maximum number of failed checkin attempts reached: %d, quitting...", a.MaxRetry()))
+			if err := transfers.Stop(); err != nil {
+				cli.Message(cli.WARN, err.Error())
+			}
 			os.Exit(0)
 		}
 		if a.Wait() >= 0 {
@@ -123,7 +134,10 @@ func Run(a agent.Agent, c clients.Client) {
 				sleepTime = a.Wait()
 			}
 			cli.Message(cli.NOTE, fmt.Sprintf("Sleeping for %s at %s", sleepTime.String(), time.Now().UTC().Format(time.RFC3339)))
+			acceptance.Event("sleep", int64(sleepTime), a.Skew())
+			started := time.Now()
 			time.Sleep(sleepTime)
+			acceptance.Event("wake", int64(time.Since(started)), int64(a.Wait()))
 		}
 	}
 }
@@ -149,8 +163,23 @@ func checkIn() {
 		msg.Payload = messages.AgentInfo{}
 	}
 
+	acceptance.Event("check", 0, 0)
+	if list, ok := msg.Payload.([]jobs.Job); ok {
+		for _, job := range list {
+			if f, ok := job.Payload.(jobs.Transfer); ok {
+				acceptance.Event("outbound", int64(f.Phase), f.Offset)
+			}
+		}
+	}
+
 	// Send the message to Merlin server or parent Agent
 	bases, err := c.Send(msg)
+	if errors.Is(err, envelope.ErrBusy) {
+		// Local file backpressure is retried by the same ordinary scheduler; it
+		// neither changes pacing nor consumes the transport failure allowance.
+		messageService.Retry(msg)
+		return
+	}
 
 	if err != nil {
 		agentService.IncrementFailed()
@@ -161,7 +190,7 @@ func checkIn() {
 			cli.Message(cli.WARN, fmt.Sprintf("JA3 rollback failed: %s", rollbackErr))
 		}
 		// Keep the queued message for the next scheduled send, including the first default-client attempt.
-		messageService.Store(msg)
+		messageService.Retry(msg)
 		if recovered {
 			cli.Message(cli.NOTE, "JA3 failed sends reached the rollback threshold; restored the protocol client")
 			if a.MaxRetry() != 0 {
@@ -174,6 +203,9 @@ func checkIn() {
 		// Determine if the max number of failed checkins has been reached
 		if a.Failed() >= a.MaxRetry() && a.MaxRetry() != 0 {
 			cli.Message(cli.WARN, fmt.Sprintf("maximum number of failed checkin attempts reached: %d, quitting...", a.MaxRetry()))
+			if err := transfers.Stop(); err != nil {
+				cli.Message(cli.WARN, err.Error())
+			}
 			os.Exit(0)
 		} else {
 			cli.Message(cli.NOTE, fmt.Sprintf("%d out of %d total failed checkins", a.Failed(), a.MaxRetry()))
@@ -196,6 +228,7 @@ func checkIn() {
 		return
 	}
 
+	msg.Release()
 	clientService.JA3SendSucceeded()
 	if clientService.JA3RecoveryPending() && c.Get("client-mode") == "mythic" {
 		messageService.QueueRecovery(clientService.JA3RecoveryTaskID(), clientService.RecoveryMessage())
@@ -208,6 +241,9 @@ func checkIn() {
 
 	// Handle return messages from the Merlin server or the parent Agent
 	for _, base := range bases {
+		if len(base.Delegates) > 0 {
+			acceptance.Event("parent-response-delegates", int64(len(base.Delegates)), int64(len(base.Delegates[0].Payload)))
+		}
 		cli.Message(cli.DEBUG, fmt.Sprintf("Agent ID: %s", base.ID))
 		cli.Message(cli.DEBUG, fmt.Sprintf("Message Type: %s", base.Type))
 		cli.Message(cli.DEBUG, fmt.Sprintf("Message Payload: %+v", base.Payload))
@@ -220,6 +256,9 @@ func checkIn() {
 			a := agentService.Get()
 			if a.Failed() >= a.MaxRetry() && a.MaxRetry() != 0 {
 				cli.Message(cli.WARN, fmt.Sprintf("maximum number of failed checkin attempts reached: %d, quitting...", a.MaxRetry()))
+				if err := transfers.Stop(); err != nil {
+					cli.Message(cli.WARN, err.Error())
+				}
 				os.Exit(0)
 			} else {
 				cli.Message(cli.NOTE, fmt.Sprintf("%d out of %d total failed checkins", a.Failed(), a.MaxRetry()))
@@ -242,6 +281,9 @@ func listen() {
 			// Determine if the max number of failed checkins has been reached
 			if a.Failed() >= a.MaxRetry() && a.MaxRetry() != 0 {
 				cli.Message(cli.WARN, fmt.Sprintf("maximum number of failed checkin attempts reached: %d, quitting...", a.MaxRetry()))
+				if err := transfers.Stop(); err != nil {
+					cli.Message(cli.WARN, err.Error())
+				}
 				os.Exit(0)
 			} else {
 				cli.Message(cli.NOTE, fmt.Sprintf("%d out of %d total failed checkins", a.Failed(), a.MaxRetry()))
@@ -250,6 +292,13 @@ func listen() {
 			agentService.SetFailedCheckIn(0)
 			if len(msgs) > 0 {
 				for _, msg := range msgs {
+					if list, ok := msg.Payload.([]jobs.Job); ok {
+						for _, job := range list {
+							if transfer, ok := job.Payload.(jobs.Transfer); ok {
+								acceptance.Event("udp-child-inbound", int64(transfer.Phase), transfer.Offset)
+							}
+						}
+					}
 					err = messageService.Handle(msg)
 					if err != nil {
 						cli.Message(cli.WARN, fmt.Sprintf("run.listen(): there was an error handling incoming messages: %s", err))
@@ -258,6 +307,9 @@ func listen() {
 						a := agentService.Get()
 						if a.Failed() >= a.MaxRetry() && a.MaxRetry() != 0 {
 							cli.Message(cli.WARN, fmt.Sprintf("maximum number of failed checkin attempts reached: %d, quitting...", a.MaxRetry()))
+							if err := transfers.Stop(); err != nil {
+								cli.Message(cli.WARN, err.Error())
+							}
 							os.Exit(0)
 						} else {
 							cli.Message(cli.NOTE, fmt.Sprintf("%d out of %d total failed checkins", a.Failed(), a.MaxRetry()))

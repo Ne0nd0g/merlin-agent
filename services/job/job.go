@@ -27,6 +27,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	// 3rd Party
@@ -40,11 +41,14 @@ import (
 	"github.com/Ne0nd0g/merlin-agent/v2/commands"
 	"github.com/Ne0nd0g/merlin-agent/v2/services/agent"
 	"github.com/Ne0nd0g/merlin-agent/v2/services/client"
+	transfers "github.com/Ne0nd0g/merlin-agent/v2/services/transfer"
 	"github.com/Ne0nd0g/merlin-agent/v2/socks"
 )
 
 // Service is the structure used to interact with job objects
 type Service struct {
+	collectionMu  sync.Mutex
+	transferTurn  bool
 	Agent         uuid.UUID
 	AgentService  *agent.Service
 	ClientService *client.Service
@@ -91,28 +95,41 @@ func (s *Service) AddResult(agent uuid.UUID, stdOut, stdErr string) {
 	out <- job
 }
 
-// Get blocks waiting for a job from the out channel
+// Get waits for ordinary job output. Negative-wait transfer wake-ups are
+// collected directly by message.Get so no stale data phase enters its queue.
 func (s *Service) Get() []jobs.Job {
 	cli.Message(cli.DEBUG, "services/job.Get(): entering into function")
-	job := <-out
-	cli.Message(cli.DEBUG, fmt.Sprintf("services/job.Check(): leaving function with: %+v", job))
-	return []jobs.Job{job}
+	return []jobs.Job{<-out}
 }
 
 // Check does not block and returns any jobs ready to be returned to the Merlin server
 func (s *Service) Check() (returnJobs []jobs.Job) {
 	cli.Message(cli.DEBUG, "services/job.Check(): entering into function")
-	// Check the output channel
-	for {
-		if len(out) > 0 {
-			job := <-out
-			returnJobs = append(returnJobs, job)
-		} else {
-			break
+	s.collectionMu.Lock()
+	defer s.collectionMu.Unlock()
+	files := transfers.NewService(s.Agent)
+	if s.transferTurn {
+		if ready := files.Outbound(); len(ready) > 0 {
+			s.transferTurn = false
+			return ready
 		}
 	}
-	cli.Message(cli.DEBUG, fmt.Sprintf("services/job.Check(): Leaving function with %+v", returnJobs))
-	return returnJobs
+	// Ordinary output, including an oversized result, travels without file data.
+	for count := len(out); count > 0; count-- {
+		select {
+		case j := <-out:
+			returnJobs = append(returnJobs, j)
+		default:
+			count = 0
+		}
+	}
+	if len(returnJobs) > 0 {
+		s.transferTurn = true
+		return returnJobs
+	}
+	s.transferTurn = false
+	return files.Outbound()
+
 }
 
 // Control handles jobs that have the CONTROL type used to configure the Agent or the network communication client
@@ -135,6 +152,9 @@ func (s *Service) Control(job jobs.Job) {
 			results.Stderr = fmt.Sprintf("there was an error changing the client's connection address: %s", err)
 		}
 	case "exit":
+		if err := transfers.Stop(); err != nil {
+			cli.Message(cli.WARN, err.Error())
+		}
 		os.Exit(0)
 	case "initialize":
 		cli.Message(cli.NOTE, "Received agent re-initialize message")
@@ -301,14 +321,18 @@ func (s *Service) Control(job jobs.Job) {
 
 // Handle takes a list of jobs and places them into a job channel if they are a valid type, so they can be executed
 func (s *Service) Handle(Jobs []jobs.Job) {
-	cli.Message(cli.DEBUG, fmt.Sprintf("services/job.Handle(): entering into function with %+v", Jobs))
+	cli.Message(cli.DEBUG, fmt.Sprintf("services/job.Handle(): received %d jobs", len(Jobs)))
 	for _, job := range Jobs {
 		// If the job belongs to this agent
 		if job.AgentID == s.Agent {
 			cli.Message(cli.SUCCESS, fmt.Sprintf("%s job type received!", job.Type))
 			switch job.Type {
+			case jobs.TRANSFER:
+				if err := transfers.NewService(s.Agent).Handle(job); err != nil {
+					cli.Message(cli.WARN, err.Error())
+				}
 			case jobs.FILETRANSFER:
-				in <- job
+				out <- jobs.Job{AgentID: job.AgentID, ID: job.ID, Token: job.Token, Type: jobs.RESULT, Payload: jobs.Results{Stderr: "file transfer upgrade required: legacy transfer rejected"}}
 			case jobs.CONTROL:
 				s.Control(job)
 			case jobs.CMD:
@@ -354,21 +378,7 @@ func execute() {
 			case jobs.CMD:
 				result = commands.ExecuteCommand(job.Payload.(jobs.Command))
 			case jobs.FILETRANSFER:
-				if job.Payload.(jobs.FileTransfer).IsDownload {
-					result = commands.Download(job.Payload.(jobs.FileTransfer))
-				} else {
-					ft, err := commands.Upload(job.Payload.(jobs.FileTransfer))
-					if err != nil {
-						result.Stderr = err.Error()
-					}
-					out <- jobs.Job{
-						AgentID: job.AgentID,
-						ID:      job.ID,
-						Token:   job.Token,
-						Type:    jobs.FILETRANSFER,
-						Payload: ft,
-					}
-				}
+				result.Stderr = "file transfer upgrade required: legacy transfer rejected"
 			case jobs.MODULE:
 				switch strings.ToLower(job.Payload.(jobs.Command).Command) {
 				case "clr":
@@ -384,16 +394,16 @@ func execute() {
 				case "memory":
 					result = commands.Memory(job.Payload.(jobs.Command))
 				case "minidump":
-					ft, err := commands.MiniDump(job.Payload.(jobs.Command))
+					path, name, err := commands.MiniDumpFile(job.Payload.(jobs.Command))
 					if err != nil {
 						result.Stderr = err.Error()
-					}
-					out <- jobs.Job{
-						AgentID: job.AgentID,
-						ID:      job.ID,
-						Token:   job.Token,
-						Type:    jobs.FILETRANSFER,
-						Payload: ft,
+					} else {
+						err = transfers.NewService(job.AgentID).Generated(job, path, name)
+						if err != nil {
+							result.Stderr = err.Error()
+						} else {
+							return
+						}
 					}
 				case "netstat":
 					result = commands.Netstat(job.Payload.(jobs.Command))

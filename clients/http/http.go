@@ -27,8 +27,10 @@ package http
 import (
 	// Standard
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"fmt"
+	fileEnvelope "github.com/Ne0nd0g/merlin-agent/v2/clients"
 	"io"
 	"math/rand"
 	"net/http"
@@ -346,6 +348,12 @@ func (client *Client) Listen() (returnMessages []messages.Base, err error) {
 // The function also decodes and decrypts response messages and returns a Merlin message structure.
 // This is where the client's logic is for communicating with the server.
 func (client *Client) Send(m messages.Base) (returnMessages []messages.Base, err error) {
+	reservation, bounds, reserveErr := fileEnvelope.ReserveOutbound(client, m)
+	if reserveErr != nil {
+		return nil, reserveErr
+	}
+	defer reservation.Release()
+
 	cli.Message(cli.DEBUG, fmt.Sprintf("clients/http.Send(): Entering into function with message: %+v", m))
 	cli.Message(cli.NOTE, fmt.Sprintf("Sending %s message to %s", m.Type, client.URL[client.currentURL]))
 
@@ -362,12 +370,35 @@ func (client *Client) Send(m messages.Base) (returnMessages []messages.Base, err
 		return
 	}
 
+	if err = fileEnvelope.CheckEncoded(m, data, bounds); err != nil {
+		return nil, err
+	}
+
+	if err = m.SettleEncoding(reservation, int64(cap(data))); err != nil {
+		return nil, err
+	}
+
 	// Build the POST request
 	req, reqErr := http.NewRequest("POST", client.URL[client.currentURL], bytes.NewReader(data))
 	if reqErr != nil {
 		err = fmt.Errorf("there was an error building the HTTP request:\r\n%s", reqErr.Error())
 		return
 	}
+
+	ownedBody := fileEnvelope.OwnRequestBody(req.Body, reservation)
+	req.Body = ownedBody
+	releaseFactory := ownedBody.Hold()
+	defer releaseFactory()
+	if getBody := req.GetBody; getBody != nil {
+		req.GetBody = func() (io.ReadCloser, error) {
+			r, e := getBody()
+			if e != nil {
+				return nil, e
+			}
+			return ownedBody.Fork(r), nil
+		}
+	}
+	defer func() { _ = req.Body.Close() }()
 
 	if req != nil {
 		req.Header.Set("User-Agent", client.UserAgent)
@@ -383,8 +414,9 @@ func (client *Client) Send(m messages.Base) (returnMessages []messages.Base, err
 
 	// Send the request
 	cli.Message(cli.DEBUG, fmt.Sprintf("Sending POST request size: %d to: %s", req.ContentLength, client.URL[client.currentURL]))
-	cli.Message(cli.DEBUG, fmt.Sprintf("HTTP Request:\r\n%+v", req))
 	resp, err := client.Client.Do(req)
+	req.GetBody = nil
+	releaseFactory()
 
 	// Must rotate URL before error check to keep the URL from getting stuck on the same server
 	if client.Authenticator.String() == "OPAQUE" && len(client.secret) != 64 {
@@ -456,8 +488,8 @@ func (client *Client) Send(m messages.Base) (returnMessages []messages.Base, err
 		err = fmt.Errorf("there was an error with the http client while performing a POST:\r\n%s", err.Error())
 		return
 	}
-	cli.Message(cli.DEBUG, fmt.Sprintf("HTTP Response:\r\n%+v", resp))
 
+	defer func() { _ = resp.Body.Close() }()
 	switch resp.StatusCode {
 	case 200:
 		break
@@ -498,21 +530,13 @@ func (client *Client) Send(m messages.Base) (returnMessages []messages.Base, err
 
 	// Check to make sure message response contained data
 	if resp.ContentLength == 0 {
-		err = fmt.Errorf("the response message did not contain any data")
-		return
-	}
-
-	data, err = io.ReadAll(resp.Body)
-	if err != nil {
-		err = fmt.Errorf("clients/http.Send(): there was an error reading the response body to bytes: %s", err)
-		return
+		return nil, nil
 	}
 
 	var respMessage messages.Base
-	respMessage, err = client.Deconstruct(data)
+	respMessage, err = fileEnvelope.ReadBase(context.Background(), resp.Body, resp.ContentLength, client.Deconstruct)
 	if err != nil {
-		err = fmt.Errorf("clients/http.Send(): there was an error deconstructing the HTTP response data: %s", err)
-		return
+		return nil, fmt.Errorf("reading HTTP response: %w", err)
 	}
 
 	// Update the Agent's JWT if the server returned one in the response message
@@ -666,6 +690,13 @@ func (client *Client) Get(key string) (value string) {
 	cli.Message(cli.DEBUG, fmt.Sprintf("clients/http.Get(): entering into function with key: %s", key))
 	defer cli.Message(cli.DEBUG, fmt.Sprintf("clients/http.Get(): leaving function with value: %s", value))
 	switch strings.ToLower(key) {
+	case "transforms":
+		names := make([]string, 0, len(client.transformers))
+		for _, t := range client.transformers {
+			names = append(names, t.String())
+		}
+		value = strings.Join(names, ",")
+
 	case "client-mode":
 		value = "merlin"
 	case "ja3":
@@ -752,10 +783,10 @@ func (client *Client) Construct(msg messages.Base) (data []byte, err error) {
 		if i == len(client.transformers) {
 			// The first call should always take a Base message
 			data, err = client.transformers[i-1].Construct(msg, client.secret)
-			cli.Message(cli.DEBUG, fmt.Sprintf("%d call with transform %s - Constructed data(%d) %T: %X\n", i, client.transformers[i-1], len(data), data, data))
+			cli.Message(cli.DEBUG, fmt.Sprintf("Transfer envelope bytes: %d", len(data)))
 		} else {
 			data, err = client.transformers[i-1].Construct(data, client.secret)
-			cli.Message(cli.DEBUG, fmt.Sprintf("%d call with transform %s - Constructed data(%d) %T: %X\n", i, client.transformers[i-1], len(data), data, data))
+			cli.Message(cli.DEBUG, fmt.Sprintf("Transfer envelope bytes: %d", len(data)))
 		}
 		if err != nil {
 			return nil, fmt.Errorf("clients/http.Construct(): there was an error calling the transformer construct function: %s", err)
@@ -767,7 +798,7 @@ func (client *Client) Construct(msg messages.Base) (data []byte, err error) {
 // Deconstruct takes in data returned from the server and runs all the Agent's transforms on it until
 // a messages.Base structure is returned. The key is used for decryption transforms
 func (client *Client) Deconstruct(data []byte) (messages.Base, error) {
-	cli.Message(cli.DEBUG, fmt.Sprintf("clients/http.Deconstruct(): entering into function with message: %+v", data))
+	cli.Message(cli.DEBUG, fmt.Sprintf("Transfer envelope bytes: %d", len(data)))
 
 	for _, transform := range client.transformers {
 		//fmt.Printf("Transformer %T: %+v\n", transform, transform)

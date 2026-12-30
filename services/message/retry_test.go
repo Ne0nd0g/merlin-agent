@@ -21,6 +21,10 @@ along with Merlin.  If not, see <http://www.gnu.org/licenses/>.
 package message
 
 import (
+	"github.com/Ne0nd0g/merlin-agent/v2/clients"
+	clientMemory "github.com/Ne0nd0g/merlin-agent/v2/clients/memory"
+	clientService "github.com/Ne0nd0g/merlin-agent/v2/services/client"
+	"github.com/Ne0nd0g/merlin-message/envelope"
 	"reflect"
 	"testing"
 
@@ -61,5 +65,68 @@ func TestMythicJA3RecoveryUsesOriginalTaskIDOnce(t *testing.T) {
 	}
 	if len(out) != 0 {
 		t.Fatal("recovery response was queued more than once")
+	}
+}
+
+type retryClient struct{ clients.Client }
+
+func (retryClient) Get(key string) string {
+	switch key {
+	case "paddingmax":
+		return "0"
+	case "protocol":
+		return "http"
+	case "transforms":
+		return "jwe,gob-base"
+	}
+	return ""
+}
+
+// Scheduling uses real local ownership and queues; transport send is represented
+// only by releasing the selected immutable buffer after the assertion.
+func TestBlockedRetryAllowsReservedPeerThrough(t *testing.T) {
+	for _, negative := range []bool{false, true} {
+		t.Run(map[bool]string{false: "periodic", true: "negative-wait"}[negative], func(t *testing.T) {
+			clients.HopBudget = envelope.Budget{}
+			repo := &clientMemory.Repository{}
+			repo.Add(retryClient{})
+			s := &Service{Agent: uuid.New(), ClientService: &clientService.Service{ClientRepo: repo}}
+			retryOwner, err := clients.HopBudget.Try(512 << 10)
+			if err != nil {
+				t.Fatal(err)
+			}
+			retry := messages.Delegate{Agent: uuid.New(), FileTransfer: true, Payload: make([]byte, 512<<10)}
+			retry.Own(retryOwner)
+			s.Retry(messages.Base{ID: s.Agent, Type: messages.CHECKIN, Delegates: []messages.Delegate{retry}})
+			queuedOwner, err := clients.HopBudget.Try(envelope.RetainedLimit - (512 << 10))
+			if err != nil {
+				t.Fatal(err)
+			}
+			queued := messages.Delegate{Agent: uuid.New(), FileTransfer: true, Payload: make([]byte, 512<<10)}
+			queued.Own(queuedOwner)
+			out <- messages.Base{ID: s.Agent, Type: messages.CHECKIN, Delegates: []messages.Delegate{queued}}
+			var selected messages.Base
+			if negative {
+				selected = s.Get()
+			} else {
+				selected = s.Check()
+			}
+			if len(selected.Delegates) != 1 || selected.Delegates[0].Agent != queued.Agent {
+				t.Fatal("blocked retry starved reserved peer")
+			}
+			selected.Release()
+			if negative {
+				selected = s.Get()
+			} else {
+				selected = s.Check()
+			}
+			if len(selected.Delegates) != 1 || selected.Delegates[0].Agent != retry.Agent {
+				t.Fatal("retry was lost")
+			}
+			selected.Release()
+			if used, peak := clients.HopBudget.Usage(); used != 0 || peak > envelope.RetainedLimit {
+				t.Fatal(used, peak)
+			}
+		})
 	}
 }

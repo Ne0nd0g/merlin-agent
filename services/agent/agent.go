@@ -33,6 +33,7 @@ import (
 	clientMemory "github.com/Ne0nd0g/merlin-agent/v2/clients/memory"
 	"github.com/Ne0nd0g/merlin-agent/v2/core"
 	"github.com/Ne0nd0g/merlin-message"
+	wire "github.com/Ne0nd0g/merlin-message/jobs"
 )
 
 // Service is the structure used to interact with Agent objects
@@ -93,17 +94,18 @@ func (s *Service) AgentInfo() messages.AgentInfo {
 
 	padding, _ := strconv.Atoi(c.Get("paddingmax"))
 	agentInfoMessage := messages.AgentInfo{
-		Version:       core.Version,
-		Build:         core.Build,
-		WaitTime:      comms.Wait.String(),
-		PaddingMax:    padding,
-		MaxRetry:      comms.Retry,
-		FailedCheckin: comms.Failed,
-		Skew:          comms.Skew,
-		Proto:         c.Get("protocol"),
-		SysInfo:       sysInfoMessage,
-		KillDate:      comms.Kill,
-		JA3:           c.Get("ja3"),
+		TransferProtocol: wire.TransferProtocol,
+		Version:          core.Version,
+		Build:            core.Build,
+		WaitTime:         comms.Wait.String(),
+		PaddingMax:       padding,
+		MaxRetry:         comms.Retry,
+		FailedCheckin:    comms.Failed,
+		Skew:             comms.Skew,
+		Proto:            c.Get("protocol"),
+		SysInfo:          sysInfoMessage,
+		KillDate:         comms.Kill,
+		JA3:              c.Get("ja3"),
 	}
 	return agentInfoMessage
 }

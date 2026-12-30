@@ -22,18 +22,16 @@ package commands
 
 import (
 	// Standard
-	"bytes"
-	"encoding/binary"
-	"encoding/gob"
+	"context"
 	"errors"
 	"fmt"
-	"io"
+	"github.com/Ne0nd0g/merlin-agent/v2/clients"
+	clientService "github.com/Ne0nd0g/merlin-agent/v2/services/client"
 	"net"
 	"strings"
-	"time"
 
 	// Merlin
-	"github.com/Ne0nd0g/merlin-message"
+	"github.com/Ne0nd0g/merlin-message/acceptance"
 	"github.com/Ne0nd0g/merlin-message/jobs"
 
 	// Internal
@@ -273,86 +271,36 @@ func accept(listener net.Listener, listenerType int) {
 // listen is an infinite loop, used as a go routine, to receive data from incoming connections and subsequently add Delegate messages to the outgoing queue
 func listen(conn net.Conn, listenerType int) {
 	for {
-		var n int
-		var err error
-		var tag uint32
-		var length uint64
-		var buff bytes.Buffer
-		for {
-			data := make([]byte, 4096)
-			n, err = conn.Read(data)
-			if err != nil {
-				if errors.Is(err, io.EOF) {
-					cli.Message(cli.WARN, fmt.Sprintf("commands/listener.listen(): connection to %s closed, removing the listener connection.", conn.RemoteAddr()))
-					// Delete the listener from the global listeners
-					for i, l := range p2pListeners {
-						if l.Listener.(net.Listener).Addr() == conn.LocalAddr() {
-							p2pListeners = append(p2pListeners[:i], p2pListeners[i+1:]...)
-							return
-						}
-					}
-				}
-				err = fmt.Errorf("commands/listener.listen(): there was an error reading data from linked agent %s: %s", conn.RemoteAddr(), err)
-				break
+		if listenerType == p2p.UDPBIND || listenerType == p2p.UDPREVERSE {
+			used, peak := clients.HopBudget.Usage()
+			acceptance.Event("udp-parent-before", used, peak)
+		}
+		msg, err := clients.ReadDelegate(context.Background(), clientService.NewClientService().Get(), conn, listenerType == p2p.UDPBIND || listenerType == p2p.UDPREVERSE)
+		if err != nil {
+			if listenerType == p2p.UDPBIND || listenerType == p2p.UDPREVERSE {
+				used, _ := clients.HopBudget.Usage()
+				acceptance.Event("udp-parent-error", used, 0)
 			}
-
-			// Add the bytes to the buffer
-			n, err = buff.Write(data[:n])
-			if err != nil {
-				err = fmt.Errorf("commands/listener.listen(): there was an error writing %d bytes from linked agent into the buffer %s: %s", n, conn.RemoteAddr(), err)
-				break
-			}
-
-			// If this is the first read on the connection determine the tag and data length
-			if tag == 0 {
-				// Ensure we have enough data to read the tag/type which is 4-bytes
-				if buff.Len() < 4 {
-					cli.Message(cli.DEBUG, fmt.Sprintf("commands/listener.listen(): Need at least 4 bytes in the buffer to read the Type/Tag for TLV but only have %d", buff.Len()))
+			cli.Message(cli.WARN, fmt.Sprintf("peer frame read failed: %s", err))
+			if listenerType == p2p.UDPBIND {
+				var networkErr *net.OpError
+				if !errors.As(err, &networkErr) && !errors.Is(err, net.ErrClosed) {
+					// A lost UDP fragment invalidates one frame, not the link.
+					// Discard its remaining datagrams and accept a later retry.
 					continue
 				}
-				tag = binary.BigEndian.Uint32(data[:4])
-				if tag != 1 {
-					err = fmt.Errorf("commands/listener.listen(): Expected a type/tag value of 1 for TLV but got %d", tag)
-					break
-				}
 			}
-
-			if length == 0 {
-				// Ensure we have enough data to read the Length from TLV which is 8-bytes plus the 4-byte tag/type size
-				if buff.Len() < 12 {
-					cli.Message(cli.DEBUG, fmt.Sprintf("commands/listener.listen(): Need at least 12 bytes in the buffer to read the Length for TLV but only have %d", buff.Len()))
-					continue
-				}
-				length = binary.BigEndian.Uint64(data[4:12])
-			}
-
-			// If we've read all the data according to the length provided in TLV, then break the for loop
-			// Type/Tag size is 4-bytes, Length size is 8-bytes for TLV
-			if uint64(buff.Len()) == length+4+8 {
-				cli.Message(cli.DEBUG, fmt.Sprintf("commands/listener.listen(): Finished reading data length of %d bytes into the buffer and moving forward to deconstruct the data", length))
-				break
-			} else {
-				cli.Message(cli.DEBUG, fmt.Sprintf("commands/listener.listen(): Read %d of %d bytes into the buffer", buff.Len(), length))
-			}
-		}
-		cli.Message(cli.NOTE, fmt.Sprintf("listener on %s read %d bytes from linked Agent %s at %s", conn.LocalAddr(), buff.Len(), conn.RemoteAddr(), time.Now().UTC().Format(time.RFC3339)))
-
-		// Check for errors from the nested FOR loop
-		if err != nil {
-			cli.Message(cli.WARN, err.Error())
-			break
-		}
-
-		// Gob decode the message
-		var msg messages.Delegate
-		reader := bytes.NewReader(buff.Bytes()[12:])
-		err = gob.NewDecoder(reader).Decode(&msg)
-		if err != nil {
-			cli.Message(cli.WARN, fmt.Sprintf("commands/listener.listen(): there was an error gob decoding a delegate message: %s", err))
 			return
 		}
 
+		if listenerType == p2p.UDPBIND || listenerType == p2p.UDPREVERSE {
+			used, _ := clients.HopBudget.Usage()
+			acceptance.Event("udp-parent-frame", int64(len(msg.Payload)), used)
+		}
 		// Store LinkedAgent
+		if listenerType == p2p.UDPBIND {
+			acceptance.Event("udp-parent-link-start", int64(len(msg.Payload)), 0)
+		}
 		_, err = peerToPeerService.GetLink(msg.Agent)
 		if err != nil {
 			// Reverse SMB & TCP agents need to be added after initial checkin
@@ -367,7 +315,13 @@ func listen(conn net.Conn, listenerType int) {
 		}
 
 		// Add the message to the queue
+		if listenerType == p2p.UDPBIND {
+			acceptance.Event("udp-parent-enqueue-start", int64(len(msg.Payload)), 0)
+		}
 		peerToPeerService.AddDelegate(msg)
+		if listenerType == p2p.UDPBIND {
+			acceptance.Event("udp-parent-enqueue-end", int64(len(msg.Payload)), 0)
+		}
 	}
 }
 
@@ -377,76 +331,23 @@ func listenUDP(listener net.PacketConn) {
 	defer cli.Message(cli.DEBUG, "command/listener.listenUDP(): exiting function")
 
 	for {
-		var err error
-		var addr net.Addr
-		var n int
-		var tag uint32
-		var length uint64
-		var buff bytes.Buffer
-		for {
-			data := make([]byte, MaxSizeUDP)
-			n, addr, err = listener.ReadFrom(data)
-			cli.Message(cli.DEBUG, fmt.Sprintf("UDP listener read %d bytes on %s from %s at %s", n, listener.LocalAddr(), addr, time.Now().UTC().Format(time.RFC3339)))
-			if err != nil {
-				err = fmt.Errorf("commands/listener.listenUDP(): there was an error accepting the UDP connection from %s : %s", addr, err)
-				break
-			}
-
-			// Add the bytes to the buffer
-			n, err = buff.Write(data[:n])
-			if err != nil {
-				err = fmt.Errorf("commands/listener.listenUDP(): there was an error writing %d bytes from linked agent into the buffer %s: %s", n, addr, err)
-				break
-			}
-
-			// If this is the first read on the connection determine the tag and data length
-			if tag == 0 {
-				// Ensure we have enough data to read the tag/type which is 4-bytes
-				if buff.Len() < 4 {
-					cli.Message(cli.DEBUG, fmt.Sprintf("commands/listener.listenUDP(): Need at least 4 bytes in the buffer to read the Type/Tag for TLV but only have %d", buff.Len()))
-					continue
-				}
-				tag = binary.BigEndian.Uint32(data[:4])
-				if tag != 1 {
-					err = fmt.Errorf("commands/listener.listenUDP(): Expected a type/tag value of 1 for TLV but got %d", tag)
-					break
-				}
-			}
-
-			if length == 0 {
-				// Ensure we have enough data to read the Length from TLV which is 8-bytes plus the 4-byte tag/type size
-				if buff.Len() < 12 {
-					cli.Message(cli.DEBUG, fmt.Sprintf("commands/listener.listenUDP(): Need at least 12 bytes in the buffer to read the Length for TLV but only have %d", buff.Len()))
-					continue
-				}
-				length = binary.BigEndian.Uint64(data[4:12])
-			}
-
-			// If we've read all the data according to the length provided in TLV, then break the for loop
-			// Type/Tag size is 4-bytes, Length size is 8-bytes for TLV
-			if uint64(buff.Len()) == length+4+8 {
-				cli.Message(cli.DEBUG, fmt.Sprintf("commands/listener.listenUDP(): Finished reading data length of %d bytes into the buffer and moving forward to deconstruct the data", length))
-				break
-			} else {
-				cli.Message(cli.DEBUG, fmt.Sprintf("commands/listener.listenUDP(): Read %d of %d bytes into the buffer", buff.Len(), length))
-			}
-		}
-		cli.Message(cli.NOTE, fmt.Sprintf("UDP listener on %s read %d bytes from %s at %s", listener.LocalAddr(), buff.Len(), addr, time.Now().UTC().Format(time.RFC3339)))
-
-		// Check for errors from the nested FOR loop
+		used, peak := clients.HopBudget.Usage()
+		acceptance.Event("udp-budget-before", used, peak)
+		reader := &peerPacketReader{conn: listener}
+		msg, err := clients.ReadDelegate(context.Background(), clientService.NewClientService().Get(), reader, true)
 		if err != nil {
-			cli.Message(cli.WARN, err.Error())
-			break
+			used, _ = clients.HopBudget.Usage()
+			acceptance.Event("udp-read-error", used, 0)
+			cli.Message(cli.WARN, fmt.Sprintf("UDP peer frame read failed: %s", err))
+			var networkErr *net.OpError
+			if errors.As(err, &networkErr) || errors.Is(err, net.ErrClosed) {
+				return
+			}
+			continue
 		}
-
-		// Gob decode the message
-		var msg messages.Delegate
-		reader := bytes.NewReader(buff.Bytes()[12:])
-		err = gob.NewDecoder(reader).Decode(&msg)
-		if err != nil {
-			cli.Message(cli.WARN, fmt.Sprintf("commands/listener.listenUDP(): there was an error gob decoding a delegate message: %s", err))
-			return
-		}
+		used, _ = clients.HopBudget.Usage()
+		acceptance.Event("udp-frame", int64(len(msg.Payload)), used)
+		addr := reader.remote
 
 		// Store LinkedAgent
 		_, err = peerToPeerService.GetLink(msg.Agent)
@@ -465,4 +366,24 @@ func listenUDP(listener net.PacketConn) {
 		// Add the message to the queue
 		peerToPeerService.AddDelegate(msg)
 	}
+}
+
+// peerPacketReader supplies the existing ordered UDP fragments to the common
+// bounded reader. It rejects interleaved origins instead of joining their bytes.
+type peerPacketReader struct {
+	conn   net.PacketConn
+	remote net.Addr
+}
+
+func (r *peerPacketReader) Read(p []byte) (int, error) {
+	n, addr, err := r.conn.ReadFrom(p)
+	if err != nil {
+		return n, err
+	}
+	if r.remote == nil {
+		r.remote = addr
+	} else if r.remote.String() != addr.String() {
+		return 0, fmt.Errorf("interleaved peer UDP fragments; retry at the ordinary exchange")
+	}
+	return n, nil
 }
